@@ -12,7 +12,7 @@ import { createHmac, createHash, randomBytes } from "node:crypto";
 import { db, initDb, claimInstanceLock, releaseInstanceLock, hasInstanceConflict, snapshotStore, proctorStore, answerStore, auditStore, superAdminAuditStore, emailStore, geofenceStore, reliabilityStore, reliabilityRollupStore, mediaAssetStore, exportTenantData, deleteTenantData } from "./db.ts";
 import { currentTenantId, tenantExams, getOrgSettings, effectiveBrandColor } from "./tenant.ts";
 import { sendMail, mailerStatus, verifySmtp, buildHtml, ctaButton, esc } from "./mailer.ts";
-import { microsoftConfig, beginMicrosoftSignIn, readSignInTxn, clearSignInTxn, exchangeMicrosoftCode, verifyMicrosoftIdToken, autoCreateDomains, emailInDomains, displayNameFor } from "./sso.ts";
+import { microsoftConfig, beginMicrosoftSignIn, readSignInTxn, clearSignInTxn, exchangeMicrosoftCode, verifyMicrosoftIdToken, emailInDomains } from "./sso.ts";
 import { renderEmailTemplate, EMAIL_TEMPLATE_DEFS } from "./emailTemplates.ts";
 import { sendSms, smsEnabled, smsStatus, recentSms } from "./sms.ts";
 import {
@@ -402,9 +402,11 @@ app.post("/api/auth/login", validate(loginSchema), async (req, res) => {
 // ── Microsoft SSO (student portal only) ───────────────────────────────────────
 // Signs in student accounts. First sign-in matches the Microsoft account's email to the student's
 // email and links it (ssoSubject); from then on only that Microsoft identity works for the account.
-// If there is no such student, one is created ONLY when the school opted in (MS_AUTO_CREATE_STUDENTS)
-// and the email's domain is on MS_ALLOWED_EMAIL_DOMAINS. Staff accounts are refused, same as the
-// password door. Microsoft handles any MFA, so the app's own 2FA step is not repeated.
+// If there is no such student, one is created ONLY when the school switched on auto-create in
+// Admin > Settings (ssoAutoProvision). That can be narrowed to an email-domain list and/or an uploaded
+// roster, and it respects the plan's student limit. The school is SSO_DEFAULT_TENANT_ID, or the only
+// active school. Guest addresses (#EXT#) are never auto-created. Staff accounts are refused, same as
+// the password door. Microsoft handles any MFA, so the app's own 2FA step is not repeated.
 app.get("/api/auth/sso/config", (_req, res) => res.json({ microsoft: !!microsoftConfig() }));
 
 app.get("/api/auth/sso/microsoft/start", (_req, res) => {
@@ -439,14 +441,12 @@ app.get("/api/auth/sso/microsoft/callback", async (req, res) => {
       try { orgSettings = getOrgSettings(targetTenantId); } catch { /* no settings row */ }
       if (!orgSettings?.ssoAutoProvision) { await recordAuthAudit(req, "auth.sso_no_account", who.email); return fail("no_account"); }
 
-      // Check domain restrictions if configured
-      const emailDomain = who.email.split("@")[1]?.toLowerCase();
-      if (orgSettings.ssoAllowedDomains?.length) {
-        const allowed = orgSettings.ssoAllowedDomains.map((d) => d.toLowerCase().trim());
-        if (!emailDomain || !allowed.includes(emailDomain)) {
-          await recordAuthAudit(req, "auth.sso_domain_blocked", who.email);
-          return fail("domain_blocked");
-        }
+      // Domain restrictions, if configured. Guests invited into the school's directory (outside emails)
+      // carry "#EXT#" in their address and are never auto-created, with or without a domain list.
+      const allowed = (orgSettings.ssoAllowedDomains ?? []).map((d) => d.toLowerCase().trim().replace(/^@/, "")).filter(Boolean);
+      if (who.email.includes("#ext#") || (allowed.length > 0 && !emailInDomains(who.email, allowed))) {
+        await recordAuthAudit(req, "auth.sso_domain_blocked", who.email);
+        return fail("domain_blocked");
       }
 
       // Check roster restrictions if enabled and get profile data
@@ -463,6 +463,9 @@ app.get("/api/auth/sso/microsoft/callback", async (req, res) => {
       const tenant = db.data!.tenants.find((t) => t.id === targetTenantId);
       const trialOver = tenant?.licenseStatus === "trial" && !!tenant.licenseExpiresAt && new Date(tenant.licenseExpiresAt).getTime() < Date.now();
       if (tenant?.status === "suspended" || trialOver) { await recordAuthAudit(req, "auth.sso_blocked_tenant", who.email); return fail("blocked"); }
+
+      // The plan's student limit applies here too, same as every other way a student account is created
+      if (checkUsageLimit(targetTenantId, "students")) { await recordAuthAudit(req, "auth.sso_student_limit", who.email); return fail("limit"); }
 
       // Build full name from roster data or fallback to Microsoft name
       const buildName = () => {

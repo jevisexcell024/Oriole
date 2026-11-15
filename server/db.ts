@@ -276,34 +276,69 @@ const be = () => {
 // advisory lock on a dedicated connection lets the second copy notice and say so loudly.
 let instanceConflict = false;
 let instanceLockClient: { end: () => Promise<void> } | null = null;
+let stopInstanceRecheck: (() => void) | null = null;
 export const hasInstanceConflict = () => instanceConflict;
+
+/** Runs `tryOnce` every `ms` until it reports success, then calls `onDone` and stops. Attempts never
+ *  overlap, a failed attempt is simply retried, and the timer never keeps the process alive.
+ *  Returns a function that cancels it. */
+export function pollUntil(tryOnce: () => Promise<boolean>, ms: number, onDone: () => void): () => void {
+  let busy = false;
+  const timer = setInterval(async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      if (await tryOnce()) { clearInterval(timer); onDone(); }
+    } catch { /* try again next time */ } finally { busy = false; }
+  }, ms);
+  (timer as { unref?: () => void }).unref?.();
+  return () => clearInterval(timer);
+}
+
+/** One attempt at the lock, on a dedicated connection that is kept open while we hold it. */
+async function tryTakeInstanceLock(url: string): Promise<boolean> {
+  const pgModule = (await import("pg")) as unknown as {
+    default?: { Client: new (cfg: unknown) => PgClient };
+    Client?: new (cfg: unknown) => PgClient;
+  };
+  const Client = pgModule.Client ?? pgModule.default!.Client;
+  const client = new Client({ connectionString: url, ssl: process.env.DATABASE_SSL === "false" ? undefined : { rejectUnauthorized: false } });
+  await client.connect();
+  let won = false;
+  try {
+    const { rows } = await client.query("select pg_try_advisory_lock(727001) as ok");
+    won = !!rows[0]?.ok;
+  } finally {
+    if (won) instanceLockClient = client;
+    else await client.end().catch(() => { /* ignore */ });
+  }
+  return won;
+}
+
 /** Returns false if another process already holds the lock (or true / not applicable). */
 export async function claimInstanceLock(): Promise<boolean> {
   const url = process.env.DATABASE_URL;
   if (!url || be().kind !== "postgres") return true;
   try {
-    const pgModule = (await import("pg")) as unknown as {
-      default?: { Client: new (cfg: unknown) => PgClient };
-      Client?: new (cfg: unknown) => PgClient;
-    };
-    const Client = pgModule.Client ?? pgModule.default!.Client;
-    const client = new Client({ connectionString: url, ssl: process.env.DATABASE_SSL === "false" ? undefined : { rejectUnauthorized: false } });
-    await client.connect();
-    const { rows } = await client.query("select pg_try_advisory_lock(727001) as ok");
-    if (rows[0]?.ok) { instanceLockClient = client; return true; }
-    await client.end();
-    instanceConflict = true;
-    return false;
+    if (await tryTakeInstanceLock(url)) return true;
   } catch {
     return true; // never block startup over a diagnostic
   }
+  instanceConflict = true;
+  // The other copy may only be shutting down (a host restart briefly overlaps old and new). Keep
+  // checking: once the lock frees we take it and the warning clears, so /api/health stays truthful.
+  stopInstanceRecheck = pollUntil(() => tryTakeInstanceLock(url), 60_000, () => {
+    instanceConflict = false;
+    console.info("✅ The other Oriole process has stopped — this one now holds the instance lock.");
+  });
+  return false;
 }
 interface PgClient {
   connect: () => Promise<void>;
   query: (sql: string) => Promise<{ rows: { ok?: boolean }[] }>;
   end: () => Promise<void>;
 }
-export async function releaseInstanceLock() { try { await instanceLockClient?.end(); } catch { /* ignore */ } instanceLockClient = null; }
+export async function releaseInstanceLock() { stopInstanceRecheck?.(); stopInstanceRecheck = null; try { await instanceLockClient?.end(); } catch { /* ignore */ } instanceLockClient = null; }
 
 // Serializes full-mirror flushes: the delete-then-reinsert in write() is not
 // safe to run concurrently on a real (non-PGlite) backend — two overlapping
