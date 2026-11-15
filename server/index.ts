@@ -14,6 +14,7 @@ import { currentTenantId, tenantExams, getOrgSettings, effectiveBrandColor } fro
 import { sendMail, mailerStatus, verifySmtp, buildHtml, ctaButton, esc } from "./mailer.ts";
 import { microsoftConfig, beginMicrosoftSignIn, readSignInTxn, clearSignInTxn, exchangeMicrosoftCode, verifyMicrosoftIdToken, emailInDomains, pickSsoSchool } from "./sso.ts";
 import { renderEmailTemplate, EMAIL_TEMPLATE_DEFS } from "./emailTemplates.ts";
+import { buildExamsOverview } from "./examsOverview.ts";
 import { sendSms, smsEnabled, smsStatus, recentSms } from "./sms.ts";
 import {
   clearSession, currentUser, issueSession, requireAuth, requireRole, requireRoles, toSafeUser,
@@ -3680,76 +3681,9 @@ app.get("/api/admin/exams", requirePermission("exams.view"), (req, res) => {
 // Aggregated data for the Manage-Exams dashboard (cards, charts, exam cards).
 app.get("/api/admin/exams-overview", requirePermission("exams.view"), (req, res) => {
   const tenantId = currentTenantId(req);
-  const d = db.data!;
-  const realExams = d.exams.filter((e) => !e.practice && e.tenantId === tenantId);
-  const realExamIds = new Set(realExams.map((e) => e.id));
-  const candidateIds = new Set(d.users.filter((u) => u.role === "candidate" && u.tenantId === tenantId).map((u) => u.id));
-  const submitted = d.attempts.filter((a) => a.status === "submitted" && realExamIds.has(a.examId));
-  const nowMs = Date.now();
-
-  // Map a question type to a coarse pattern bucket used by the tabs + pattern chart.
-  const bucketOf = (t: string): "mcq" | "shorts" | "written" | "viva" =>
-    (["mcq", "multi_select", "true_false"].includes(t) ? "mcq" : t === "short" ? "shorts" : t === "code" ? "viva" : "written");
-
-  const tenantQuestions = d.questions.filter((q) => realExamIds.has(q.examId));
-  const qByExam = new Map<string, Question[]>();
-  for (const q of tenantQuestions) { const a = qByExam.get(q.examId) ?? []; a.push(q); qByExam.set(q.examId, a); }
-  const classOf = (examId: string) => d.classes.find((c) => c.tenantId === tenantId && c.assignments.some((a) => a.examId === examId))?.name ?? null;
-
-  const pendingReviews = d.attempts.filter((a) => a.gradingStatus === "pending_review" && realExamIds.has(a.examId)).length;
-  const reviewPct = submitted.length ? Math.round((pendingReviews / submitted.length) * 100) : 0;
-  const upcoming = realExams.filter((e) => e.availableFrom && new Date(e.availableFrom).getTime() > nowMs).length;
-
-  // Enrollment per exam → "most interested subjects".
-  const enrollByExam = new Map<string, number>();
-  for (const r of d.registrations) { if (!candidateIds.has(r.candidateId)) continue; enrollByExam.set(r.examId, (enrollByExam.get(r.examId) ?? 0) + 1); }
-  const totalEnroll = [...enrollByExam.values()].reduce((p, c) => p + c, 0);
-  const palette = ["#15805A", "#2BAE84", "#E9B949", "#9DD3BE", "#0E8F8A", "#5B8DEF"];
-  const subjectsEnroll = [...enrollByExam.entries()]
-    .map(([id, count]) => ({ subject: examById(id)?.subject || examById(id)?.title || "Exam", count }))
-    .sort((a, b) => b.count - a.count).slice(0, 4)
-    .map((s, i) => ({ subject: s.subject, count: s.count, pct: totalEnroll ? Math.round((s.count / totalEnroll) * 100) : 0, color: palette[i] }));
-
-  // Question-pattern distribution (shorts folded into written for a 3-way display).
-  const patt = { mcq: 0, written: 0, viva: 0 };
-  for (const q of tenantQuestions) { const b = bucketOf(q.type); patt[b === "shorts" ? "written" : b]++; }
-  const pTotal = patt.mcq + patt.written + patt.viva || 1;
-  const questionPattern = {
-    mcq: Math.round((patt.mcq / pTotal) * 100),
-    written: Math.round((patt.written / pTotal) * 100),
-    viva: Math.round((patt.viva / pTotal) * 100),
-  };
-
-  // Subject-wise average score → radar.
-  const scoreByExam = new Map<string, number[]>();
-  for (const a of submitted) { const arr = scoreByExam.get(a.examId) ?? []; arr.push(a.score ?? 0); scoreByExam.set(a.examId, arr); }
-  const subjectScores = realExams.slice(0, 8).map((e) => {
-    const arr = scoreByExam.get(e.id) ?? [];
-    return { subject: e.subject || e.code || e.title.slice(0, 12), score: arr.length ? Math.round(arr.reduce((p, c) => p + c, 0) / arr.length) : 0 };
-  });
-
-  const exams = realExams.map((e) => {
-    const qs = qByExam.get(e.id) ?? [];
-    const counts: Record<string, number> = { mcq: 0, shorts: 0, written: 0, viva: 0 };
-    for (const q of qs) counts[bucketOf(q.type)]++;
-    const dominant = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
-    return {
-      id: e.id, title: e.title, code: e.code, status: e.status,
-      subject: e.subject ?? null, coverImage: e.coverImage ?? null,
-      className: classOf(e.id),
-      scheduledStart: e.availableFrom ?? null,
-      durationMinutes: e.durationMinutes,
-      marks: qs.reduce((p, q) => p + (q.points || 0), 0),
-      questionCount: qs.length,
-      type: dominant && dominant[1] > 0 ? dominant[0] : "mcq",
-    };
-  });
-
-  const certified = d.certificates.filter((c) => c.tenantId === tenantId).length;
-  res.json({
-    cards: { totalExams: realExams.length, totalStudents: candidateIds.size, certified, upcoming, reviewPct, pendingReviews },
-    subjectsEnroll, totalEnroll, questionPattern, subjectScores, exams,
-  });
+  let passMark = 50;
+  try { if (tenantId) passMark = getOrgSettings(tenantId).defaultPassingScore ?? 50; } catch { /* no settings row yet */ }
+  res.json(buildExamsOverview(db.data!, { tenantId, nowMs: Date.now(), passMark }));
 });
 
 app.post("/api/admin/exams", requirePermission("exams.create"), async (req, res) => {
