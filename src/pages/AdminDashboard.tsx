@@ -5,6 +5,7 @@ import {
   ChevronRight, Users, Activity, Clock, Eye, Brain, BookOpen, Zap,
 } from "lucide-react";
 import { ResponsiveContainer, AreaChart, Area, PieChart, Pie, Cell, CartesianGrid, XAxis, YAxis, Tooltip } from "recharts";
+import { areaLook, isDense } from "@/lib/chartStyle";
 import { AdminShell } from "@/components/AdminShell";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
@@ -108,10 +109,11 @@ function StatCard({ label, value, sub, subUp, accent, live, warn }:
 
 function Trend({ data, series, height = 160 }:
   { data: Record<string, string | number>[]; series: { key: string; color: string; id: string }[]; height?: number }) {
+  const dense = isDense(data.length);
   return (
     <div style={{ height }}>
       <ResponsiveContainer width="100%" height="100%">
-        <AreaChart data={data} margin={{ top: 4, right: 0, bottom: 0, left: -22 }}>
+        <AreaChart data={data} margin={{ top: 4, right: 0, bottom: 0, left: dense ? 0 : -22 }}>
           <defs>
             {series.map((s) => (
               <linearGradient key={s.id} id={s.id} x1="0" y1="0" x2="0" y2="1">
@@ -120,12 +122,12 @@ function Trend({ data, series, height = 160 }:
               </linearGradient>
             ))}
           </defs>
-          <CartesianGrid strokeDasharray="3 3" stroke="rgba(128,128,128,0.15)" vertical={false} />
+          {!dense && <CartesianGrid strokeDasharray="3 3" stroke="rgba(128,128,128,0.15)" vertical={false} />}
           <XAxis dataKey="label" axisLine={false} tickLine={false} tick={{ fontSize: 10, fill: "var(--muted)", fontFamily: SANS }} />
-          <YAxis axisLine={false} tickLine={false} width={34} tick={{ fontSize: 10, fill: "var(--muted)", fontFamily: SANS }} />
+          <YAxis hide={dense} axisLine={false} tickLine={false} width={34} tick={{ fontSize: 10, fill: "var(--muted)", fontFamily: SANS }} />
           <Tooltip contentStyle={tip} labelStyle={{ color: "var(--muted)", fontFamily: SANS }} itemStyle={{ fontFamily: SANS }} />
           {series.map((s) => (
-            <Area key={s.key} type="monotone" dataKey={s.key} stroke={s.color} strokeWidth={2} fill={`url(#${s.id})`} />
+            <Area key={s.key} dataKey={s.key} {...areaLook(data.length, s.color, s.id)} />
           ))}
         </AreaChart>
       </ResponsiveContainer>

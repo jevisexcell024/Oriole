@@ -4,6 +4,7 @@ import {
   BookOpen, Calendar as CalendarIcon, Clock, TrendingUp, TrendingDown, ChevronRight, ChevronLeft, CheckCircle2, Circle, Search, ListChecks,
 } from "lucide-react";
 import { ResponsiveContainer, AreaChart, Area, CartesianGrid, XAxis, Tooltip } from "recharts";
+import { areaLook, isDense } from "@/lib/chartStyle";
 import { Shell } from "@/components/Shell";
 import { Skeleton } from "@/components/ui";
 import { api } from "@/lib/api";
@@ -237,11 +238,11 @@ export function Dashboard() {
                             <stop offset="0%" stopColor={LIME} stopOpacity={0.35} /><stop offset="100%" stopColor={LIME} stopOpacity={0} />
                           </linearGradient>
                         </defs>
-                        <CartesianGrid stroke={BORDER} strokeDasharray="3 3" vertical={false} />
+                        {!isDense(hoursActivity.length) && <CartesianGrid stroke={BORDER} strokeDasharray="3 3" vertical={false} />}
                         <XAxis dataKey="day" tick={{ fill: DIM, fontSize: 11, fontFamily: MONO }} axisLine={false} tickLine={false} />
                         <Tooltip contentStyle={{ background: SURFACE, border: `1px solid ${LIME}`, borderRadius: 8, fontFamily: MONO, fontSize: 12 }} labelStyle={{ color: FG }}
                           formatter={(v) => [`${v} hrs`, "Time"]} />
-                        <Area type="monotone" dataKey="hours" stroke={LIME} strokeWidth={2} fill="url(#hoursGrad)" dot={{ r: 3, fill: LIME }} activeDot={{ r: 5 }} />
+                        <Area dataKey="hours" {...areaLook(hoursActivity.length, LIME, "hoursGrad", { dot: { r: 3, fill: LIME }, activeDot: { r: 5 } })} />
                       </AreaChart>
                     </ResponsiveContainer>
                   </div>

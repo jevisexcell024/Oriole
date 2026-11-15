@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { Download, TrendingUp, TrendingDown, Minus, Loader2, AlertTriangle, Image as ImageIcon, FileCode } from "lucide-react";
 import { downloadPng, downloadSvg } from "@/lib/exportChart";
+import { areaLook, lineLook, isDense } from "@/lib/chartStyle";
 import {
   ResponsiveContainer, LineChart, Line, AreaChart, Area, BarChart, Bar, PieChart, Pie, Cell,
   XAxis, YAxis, CartesianGrid, Tooltip,
@@ -104,13 +105,13 @@ export function AdminAnalytics() {
               <>
                 <div style={{ height: 200 }}>
                   <ResponsiveContainer width="100%" height="100%">
-                    <LineChart data={d.subjectTrend} margin={{ top: 4, right: 4, bottom: 0, left: -20 }}>
-                      <CartesianGrid stroke="rgba(255,255,255,0.03)" strokeDasharray="3 3" vertical={false} />
+                    <LineChart data={d.subjectTrend} margin={{ top: 4, right: 4, bottom: 0, left: isDense(d.subjectTrend.length) ? 0 : -20 }}>
+                      {!isDense(d.subjectTrend.length) && <CartesianGrid stroke="rgba(255,255,255,0.03)" strokeDasharray="3 3" vertical={false} />}
                       <XAxis dataKey="month" tick={{ fill: DIM, fontSize: 10 }} axisLine={false} tickLine={false} />
-                      <YAxis domain={[0, 100]} tick={{ fill: DIM, fontSize: 10 }} axisLine={false} tickLine={false} />
+                      <YAxis hide={isDense(d.subjectTrend.length)} domain={[0, 100]} tick={{ fill: DIM, fontSize: 10 }} axisLine={false} tickLine={false} />
                       <Tooltip content={<DarkTooltip />} />
                       {d.topSubjects.map((subj, i) => (
-                        <Line key={subj} type="monotone" dataKey={subj} name={subj} stroke={SUBJECT_COLORS[i % SUBJECT_COLORS.length]} strokeWidth={1.5} dot={false} activeDot={{ r: 4 }} connectNulls />
+                        <Line key={subj} dataKey={subj} name={subj} {...lineLook(d.subjectTrend.length, SUBJECT_COLORS[i % SUBJECT_COLORS.length])} connectNulls />
                       ))}
                     </LineChart>
                   </ResponsiveContainer>
@@ -238,11 +239,11 @@ export function AdminAnalytics() {
               <ResponsiveContainer width="100%" height="100%">
                 <AreaChart data={d.monthlyPerformance}>
                   <defs><linearGradient id="gMonthlyScore" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor={LIME} stopOpacity={0.35} /><stop offset="100%" stopColor={LIME} stopOpacity={0} /></linearGradient></defs>
-                  <CartesianGrid stroke="rgba(255,255,255,0.03)" strokeDasharray="3 3" vertical={false} />
+                  {!isDense(d.monthlyPerformance.length) && <CartesianGrid stroke="rgba(255,255,255,0.03)" strokeDasharray="3 3" vertical={false} />}
                   <XAxis dataKey="month" tick={{ fill: DIM, fontSize: 10 }} axisLine={false} tickLine={false} />
-                  <YAxis domain={[0, 100]} tick={{ fill: DIM, fontSize: 10 }} axisLine={false} tickLine={false} />
+                  <YAxis hide={isDense(d.monthlyPerformance.length)} domain={[0, 100]} tick={{ fill: DIM, fontSize: 10 }} axisLine={false} tickLine={false} />
                   <Tooltip content={<DarkTooltip />} />
-                  <Area type="monotone" dataKey="score" name={t("aan.stOverallScore")} stroke={LIME} strokeWidth={2} fill="url(#gMonthlyScore)" dot={{ r: 3.5, fill: LIME, stroke: CARD, strokeWidth: 2 }} connectNulls />
+                  <Area dataKey="score" name={t("aan.stOverallScore")} {...areaLook(d.monthlyPerformance.length, LIME, "gMonthlyScore", { dot: { r: 3.5, fill: LIME, stroke: CARD, strokeWidth: 2 } })} connectNulls />
                 </AreaChart>
               </ResponsiveContainer>
             </div>

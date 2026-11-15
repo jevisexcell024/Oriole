@@ -10,6 +10,7 @@ import {
 import { SuperAdminShell } from "@/components/SuperAdminShell";
 import { PageHeader } from "@/components/PageHeader";
 import { Skeleton, ErrorBanner } from "@/components/ui";
+import { areaLook, isDense } from "@/lib/chartStyle";
 import { api } from "@/lib/api";
 import { useT } from "@/lib/i18n";
 import { clsx } from "clsx";
@@ -206,12 +207,12 @@ export function SuperAdminDashboard() {
                         <linearGradient id="dashSchools" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor={LIME} stopOpacity={0.35} /><stop offset="100%" stopColor={LIME} stopOpacity={0} /></linearGradient>
                         <linearGradient id="dashExams" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor={CYAN} stopOpacity={0.25} /><stop offset="100%" stopColor={CYAN} stopOpacity={0} /></linearGradient>
                       </defs>
-                      <CartesianGrid stroke="rgba(255,255,255,0.06)" strokeDasharray="3 3" vertical={false} />
+                      {!isDense(trendChartData.length) && <CartesianGrid stroke="rgba(255,255,255,0.06)" strokeDasharray="3 3" vertical={false} />}
                       <XAxis dataKey="label" tick={{ fill: DIM, fontSize: 10 }} axisLine={false} tickLine={false} interval={Math.ceil(trendChartData.length / 8)} />
-                      <YAxis allowDecimals={false} tick={{ fill: DIM, fontSize: 10 }} axisLine={false} tickLine={false} width={28} />
+                      <YAxis hide={isDense(trendChartData.length)} allowDecimals={false} tick={{ fill: DIM, fontSize: 10 }} axisLine={false} tickLine={false} width={28} />
                       <Tooltip content={<DarkTooltip />} />
-                      <Area type="monotone" dataKey="schools" name="New schools" stroke={LIME} strokeWidth={2} fill="url(#dashSchools)" dot={false} />
-                      <Area type="monotone" dataKey="exams" name="New exams" stroke={CYAN} strokeWidth={2} fill="url(#dashExams)" dot={false} />
+                      <Area dataKey="schools" name="New schools" {...areaLook(trendChartData.length, LIME, "dashSchools")} />
+                      <Area dataKey="exams" name="New exams" {...areaLook(trendChartData.length, CYAN, "dashExams")} />
                     </AreaChart>
                   </ResponsiveContainer>
                 </div>
