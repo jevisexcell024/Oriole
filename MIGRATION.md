@@ -136,7 +136,7 @@ node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
 
 ### SSO — Microsoft Entra (optional)
 `MS_TENANT`, `MS_CLIENT_ID`, `MS_CLIENT_SECRET`, `MS_REDIRECT_URI`.
-SSO signs in students that already exist (matched by email). Creating a student on their first sign-in is off by default; a school admin turns it on in **Admin → Settings** (optionally limited to an email-domain list and/or a student roster). It respects the plan's student limit, never creates guest (`#EXT#`) accounts, and with more than one school set `SSO_DEFAULT_TENANT_ID` to the school new students belong to.
+SSO signs in students that already exist (matched by email). Creating a student on their first sign-in is off by default; a school admin turns it on in **Admin → Settings** (optionally limited to an email-domain list and/or a student roster). It respects the plan's student limit, never creates guest (`#EXT#`) accounts, and new students go to the school that turned it on. Only if several schools turn it on, and their domain lists don't tell them apart, set `SSO_DEFAULT_TENANT_ID`.
 Instead of `MS_CLIENT_SECRET`, a school that bans secrets can use a certificate: `MS_CLIENT_CERT_KEY_PATH` (private key PEM on the server) + `MS_CLIENT_CERT_THUMBPRINT`.
 `MS_TENANT` must be the directory's GUID (not `organizations`/`common`). SSO is for students on `/portal` only; staff use `/login`.
 

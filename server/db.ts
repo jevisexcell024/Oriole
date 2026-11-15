@@ -350,6 +350,10 @@ export const db: {
   read: () => Promise<void>;
   write: () => Promise<void>;
   upsert: <K extends keyof Schema>(key: K, item: Schema[K][number]) => Promise<void>;
+  /** Creates a NEW row: persists it AND adds it to the in-memory mirror. The app serves everything from
+   *  the mirror, so a row that is only upserted is invisible (the user can't be found, their session is
+   *  refused) until the next restart. upsert() is for objects already in the mirror. */
+  insert: <K extends keyof Schema>(key: K, item: Schema[K][number]) => Promise<void>;
   /** Runs `fn` inside a real database transaction — every `tx.upsert()` call
    *  inside it commits together or not at all (ROLLBACK + rethrow on any
    *  error). For a multi-table write that must never partially succeed (e.g.
@@ -405,6 +409,15 @@ export const db: {
        on conflict (id) do update set doc = excluded.doc`,
       [id, JSON.stringify(item)],
     );
+  },
+  async insert(key, item) {
+    const meta = TABLE_BY_KEY.get(key)!;
+    const id = String((item as unknown as Record<string, unknown>)[meta.idField]);
+    await db.upsert(key, item); // durable first: memory must never get ahead of the database
+    const rows = db.data[key] as unknown as Record<string, unknown>[];
+    const at = rows.findIndex((r) => String(r[meta.idField]) === id);
+    if (at >= 0) rows[at] = item as unknown as Record<string, unknown>;
+    else rows.push(item as unknown as Record<string, unknown>);
   },
   async transaction(fn) {
     await be().transaction(async (tx) => {

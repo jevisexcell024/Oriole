@@ -12,7 +12,7 @@ import { createHmac, createHash, randomBytes } from "node:crypto";
 import { db, initDb, claimInstanceLock, releaseInstanceLock, hasInstanceConflict, snapshotStore, proctorStore, answerStore, auditStore, superAdminAuditStore, emailStore, geofenceStore, reliabilityStore, reliabilityRollupStore, mediaAssetStore, exportTenantData, deleteTenantData } from "./db.ts";
 import { currentTenantId, tenantExams, getOrgSettings, effectiveBrandColor } from "./tenant.ts";
 import { sendMail, mailerStatus, verifySmtp, buildHtml, ctaButton, esc } from "./mailer.ts";
-import { microsoftConfig, beginMicrosoftSignIn, readSignInTxn, clearSignInTxn, exchangeMicrosoftCode, verifyMicrosoftIdToken, emailInDomains } from "./sso.ts";
+import { microsoftConfig, beginMicrosoftSignIn, readSignInTxn, clearSignInTxn, exchangeMicrosoftCode, verifyMicrosoftIdToken, emailInDomains, pickSsoSchool } from "./sso.ts";
 import { renderEmailTemplate, EMAIL_TEMPLATE_DEFS } from "./emailTemplates.ts";
 import { sendSms, smsEnabled, smsStatus, recentSms } from "./sms.ts";
 import {
@@ -404,8 +404,8 @@ app.post("/api/auth/login", validate(loginSchema), async (req, res) => {
 // email and links it (ssoSubject); from then on only that Microsoft identity works for the account.
 // If there is no such student, one is created ONLY when the school switched on auto-create in
 // Admin > Settings (ssoAutoProvision). That can be narrowed to an email-domain list and/or an uploaded
-// roster, and it respects the plan's student limit. The school is SSO_DEFAULT_TENANT_ID, or the only
-// active school. Guest addresses (#EXT#) are never auto-created. Staff accounts are refused, same as
+// roster, and it respects the plan's student limit. The school is SSO_DEFAULT_TENANT_ID, or else the
+// school that switched auto-create on (see pickSsoSchool). Guest addresses (#EXT#) are never auto-created. Staff accounts are refused, same as
 // the password door. Microsoft handles any MFA, so the app's own 2FA step is not repeated.
 app.get("/api/auth/sso/config", (_req, res) => res.json({ microsoft: !!microsoftConfig() }));
 
@@ -430,10 +430,23 @@ app.get("/api/auth/sso/microsoft/callback", async (req, res) => {
 
     // Auto-provision a new user if none exists and the feature is enabled
     if (!user) {
-      // Determine the target tenant for auto-provisioning
-      const activeTenants = db.data!.tenants.filter((t) => t.status === "active");
+      // Which school gets the new student: SSO_DEFAULT_TENANT_ID if set, otherwise the school that switched
+      // auto-create on (several → the one whose domain list matches). A platform can hold other schools,
+      // demo or test ones included, so "the only active school" is not a safe way to choose.
       let targetTenantId: string | null = env.ssoDefaultTenantId;
-      if (!targetTenantId && activeTenants.length === 1) targetTenantId = activeTenants[0].id;
+      if (!targetTenantId) {
+        const schools = db.data!.tenants.filter((t) => t.status === "active").flatMap((t) => {
+          const s = db.data!.settings.find((x) => x.id === t.id);
+          return s?.ssoAutoProvision ? [{ id: t.id, domains: (s.ssoAllowedDomains ?? []).map((d) => d.toLowerCase().trim().replace(/^@/, "")) }] : [];
+        });
+        const pick = pickSsoSchool(who.email, schools);
+        if ("id" in pick) targetTenantId = pick.id;
+        else if (pick.error === "ambiguous") {
+          logger.warn({ email: who.email, schools: schools.length }, "Microsoft SSO: several schools have auto-create on and the email domain doesn't pick one — set SSO_DEFAULT_TENANT_ID");
+          await recordAuthAudit(req, "auth.sso_no_account", who.email);
+          return fail("no_school");
+        }
+      }
       if (!targetTenantId) { await recordAuthAudit(req, "auth.sso_no_account", who.email); return fail("no_account"); }
 
       // Check if the tenant allows auto-provisioning
@@ -491,7 +504,7 @@ app.get("/api/auth/sso/microsoft/callback", async (req, res) => {
       };
       // Store studentId in a way the app expects (check if there's a studentRef or similar field)
       // For now we'll use a custom approach - the studentId can be stored and shown in profile
-      await db.upsert("users", user);
+      await db.insert("users", user); // insert, not upsert: the new student must also join the in-memory mirror, or their session is refused
       await recordAuthAudit(req, "auth.sso_provisioned", who.email);
       logger.info({ email: who.email, tenantId: targetTenantId, rosterMatch: !!rosterEntry }, "Auto-provisioned new user via Microsoft SSO");
     } else {

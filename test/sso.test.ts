@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, afterEach, vi } from "vitest";
 import jwt from "jsonwebtoken";
 import { generateKeyPairSync, type KeyObject } from "node:crypto";
-import { microsoftConfig, verifyMicrosoftIdToken, resetSigningKeyCache, clientAssertion, exchangeMicrosoftCode, emailInDomains, type MicrosoftConfig } from "../server/sso.ts";
+import { microsoftConfig, verifyMicrosoftIdToken, resetSigningKeyCache, clientAssertion, exchangeMicrosoftCode, emailInDomains, pickSsoSchool, type MicrosoftConfig } from "../server/sso.ts";
 
 const TENANT = "11111111-2222-3333-4444-555555555555";
 const cfg: MicrosoftConfig = { clientId: "client-abc", clientSecret: "s3cret", tenant: TENANT };
@@ -123,5 +123,22 @@ describe("auto-creating students on first sign-in", () => {
     expect(emailInDomains("kofi@gmail.com", d)).toBe(false);
     expect(emailInDomains("kofi@evil-school.edu", d)).toBe(false);
     expect(emailInDomains("kofi_gmail.com#EXT#@school.edu", d)).toBe(false);
+  });
+});
+describe("choosing the school for a brand-new Microsoft sign-in", () => {
+  it("picks the only school that turned auto-create on (other schools on the platform don't matter)", () => {
+    expect(pickSsoSchool("kofi@school.edu", [{ id: "t1", domains: [] }])).toEqual({ id: "t1" });
+  });
+  it("says 'none' when no school turned it on", () => {
+    expect(pickSsoSchool("kofi@school.edu", [])).toEqual({ error: "none" });
+  });
+  it("with several schools, uses the one whose domain list has the email's domain", () => {
+    const schools = [{ id: "a", domains: ["a.edu"] }, { id: "b", domains: ["school.edu"] }];
+    expect(pickSsoSchool("Kofi@School.edu", schools)).toEqual({ id: "b" });
+  });
+  it("with several schools and no unique domain match, is ambiguous rather than guessing", () => {
+    expect(pickSsoSchool("kofi@school.edu", [{ id: "a", domains: [] }, { id: "b", domains: [] }])).toEqual({ error: "ambiguous" });
+    expect(pickSsoSchool("kofi@school.edu", [{ id: "a", domains: ["school.edu"] }, { id: "b", domains: ["school.edu"] }])).toEqual({ error: "ambiguous" });
+    expect(pickSsoSchool("kofi@other.org", [{ id: "a", domains: ["a.edu"] }, { id: "b", domains: ["b.edu"] }])).toEqual({ error: "ambiguous" });
   });
 });

@@ -68,6 +68,24 @@ describe("storage layer", () => {
     await db.read();
     expect(db.data.users.find((u) => u.id === "test_u1")).toBeUndefined();
   });
+
+  it("insert() makes a new row visible to the running app AND durable (upsert alone only persists)", async () => {
+    const user = { id: "test_ins1", email: "ins@x.com", name: "Ins", role: "candidate", passwordHash: "" } as unknown as typeof db.data.users[number];
+    await db.upsert("users", user);
+    expect(db.data.users.find((u) => u.id === "test_ins1")).toBeUndefined(); // the trap insert() exists to avoid
+
+    await db.insert("users", user);
+    expect(db.data.users.filter((u) => u.id === "test_ins1")).toHaveLength(1); // visible now, not duplicated
+
+    await db.insert("users", { ...user, name: "Ins renamed" }); // same id again: replaced, never doubled
+    expect(db.data.users.filter((u) => u.id === "test_ins1")).toHaveLength(1);
+    expect(db.data.users.find((u) => u.id === "test_ins1")?.name).toBe("Ins renamed");
+
+    db.data.users = [];
+    await db.read();
+    expect(db.data.users.find((u) => u.id === "test_ins1")?.name).toBe("Ins renamed");
+    await db.remove("users", "test_ins1");
+  });
 });
 
 describe("snapshotStore (off-mirror, indexed by attempt)", () => {

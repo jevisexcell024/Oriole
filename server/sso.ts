@@ -126,6 +126,20 @@ export const resetSigningKeyCache = () => { jwksCache = null; };
 
 export interface MicrosoftIdentity { subject: string; email: string; name: string | null }
 
+/** A school that has switched on auto-create, with its (lower-cased) allowed email domains, if any. */
+export interface SsoSchool { id: string; domains: string[] }
+
+/** Which school a brand-new Microsoft sign-in belongs to, among the schools that switched auto-create on.
+ *  One school → that one. Several → the one whose domain list has the email's domain, if exactly one does.
+ *  Otherwise "none" (nobody opted in) or "ambiguous" (several did and the domain doesn't settle it). */
+export function pickSsoSchool(email: string, schools: SsoSchool[]): { id: string } | { error: "none" | "ambiguous" } {
+  if (schools.length === 0) return { error: "none" };
+  if (schools.length === 1) return { id: schools[0].id };
+  const domain = email.trim().toLowerCase().split("@").pop() ?? "";
+  const byDomain = schools.filter((s) => s.domains.includes(domain));
+  return byDomain.length === 1 ? { id: byDomain[0].id } : { error: "ambiguous" };
+}
+
 /** True when the email's domain is on the (already lower-cased) allow-list and it isn't a guest-account
  *  address. Sign-in is already limited to the school's own directory, but a directory can also hold
  *  invited outside guests (personal Gmail etc.) whose address carries "#EXT#". */
