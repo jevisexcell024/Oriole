@@ -6,6 +6,7 @@ import {
 import { Shell } from "@/components/Shell";
 import { PortalCalendar } from "@/components/PortalCalendar";
 import { PortalBanner, BannerButton } from "@/components/PortalBanner";
+import { DEFAULT_THUMBNAIL } from "@/lib/illustrations";
 import { Skeleton } from "@/components/ui";
 import { useAuth } from "@/lib/auth";
 import { attemptHours, formatSpent } from "@/lib/hoursSpent";
@@ -385,13 +386,16 @@ function ProgressRing({ pct }: { pct: number | null }) {
 // A course = one of the student's exams: icon, title, subject, progress and a play button.
 function CourseCard({ it, tile, pct }: { it: ExamListItem; tile: TileKey; pct: number }) {
   return (
-    <Link to={openTo(it)} className="group flex min-h-[184px] flex-col justify-between gap-3 rounded-2xl p-3.5 transition-colors hover:bg-[var(--card-2)]" style={{ background: SURFACE }}>
-      <div className="flex items-center gap-3">
-        <Tile icon={BookOpen} tile={tile} size={44} />
-        <div className="min-w-0">
-          <p className="line-clamp-2 text-[13px] font-bold leading-snug" style={{ color: FG }}>{it.exam.title}</p>
-          <p className="mt-0.5 truncate text-[11px]" style={{ color: DIM }}>{it.exam.subject ?? "General"}</p>
-        </div>
+    <Link to={openTo(it)} className="group flex flex-col justify-between gap-3 rounded-2xl p-3 transition-colors hover:bg-[var(--card-2)]" style={{ background: SURFACE }}>
+      {/* The thumbnail: the exam's own picture if it has one, otherwise the default illustration, on a soft tint. */}
+      <div className="flex aspect-[16/9] w-full items-center justify-center overflow-hidden rounded-xl" style={{ background: TILE[tile].bg }}>
+        {it.exam.coverImage
+          ? <img src={it.exam.coverImage} alt="" loading="lazy" decoding="async" className="h-full w-full object-cover" />
+          : <img src={DEFAULT_THUMBNAIL} alt="" aria-hidden="true" loading="lazy" decoding="async" width={520} height={520} className="h-full w-full object-contain p-1.5" />}
+      </div>
+      <div className="min-w-0 px-0.5">
+        <p className="line-clamp-2 text-[13px] font-bold leading-snug" style={{ color: FG }}>{it.exam.title}</p>
+        <p className="mt-0.5 truncate text-[11px]" style={{ color: DIM }}>{it.exam.subject ?? "General"}</p>
       </div>
       <div className="flex items-center gap-3">
         <span className="text-[11px] font-bold" style={{ color: FG }}>{pct}%</span>

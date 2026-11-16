@@ -410,3 +410,22 @@ body.exam-lockdown textarea {
   .student-ui .btn-primary:hover { background: #143F21; }
   .student-ui .btn-primary:active { background: #0F3018; }
 }
+
+/* The student banner's strip of pictures drifts slowly to the left, forever. The row holds the pictures twice, so moving it
+   by exactly half its width puts it back where it started, and the loop never shows a jump. */
+@keyframes banner-marquee { from { transform: translateX(0); } to { transform: translateX(-50%); } }
+.banner-marquee { animation: banner-marquee 80s linear infinite; will-change: transform; }
+@media (prefers-reduced-motion: reduce) { .banner-marquee { animation: none; } }
+
+/* The portal's mouse pointer on every page: a black rounded arrow with a thin white edge (so it still shows on dark panels).
+   It stays the same arrow over links, buttons, tabs and other clickable things too (no pointing hand, no "not allowed" sign).
+   The rule is !important and outside the layers so it also beats the cursor-pointer classes and inline styles used across the app.
+   Left alone on purpose, because they tell you something the arrow can't: the text cursor in text boxes, and the resize, drag and
+   zoom cursors. The second line gives sharper pictures to high-density screens; a browser that doesn't understand it ignores that
+   line and keeps the first. 5 4 is the tip of the arrow. */
+html, a, button, summary, select, label, input[type="checkbox"], input[type="radio"], input[type="range"], input[type="button"], input[type="submit"], input[type="reset"], input[type="file"],
+[role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="option"], [role="switch"], [role="checkbox"], [role="radio"],
+[class*="cursor-pointer"], [class*="cursor-not-allowed"], [class*="cursor-default"], .btn, .btn-primary, .btn-outline, .btn-danger {
+  cursor: url("/cursors/pointer.png") 5 4, auto !important;
+  cursor: image-set(url("/cursors/pointer.png") 1x, url("/cursors/pointer@2x.png") 2x) 5 4, auto !important;
+}
