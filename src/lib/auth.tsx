@@ -2,6 +2,7 @@ import { createContext, useContext, useEffect, useState, type ReactNode } from "
 import type { SafeUser } from "@shared/types";
 import { api } from "./api";
 import { applyBrandColor } from "./brandColor";
+import { clearMyData } from "./myData";
 
 interface AuthState {
   user: SafeUser | null;
@@ -66,6 +67,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const logout = async () => {
     await api.post("/auth/logout");
+    clearMyData();
     setUser(null);
     setBrandColor(DEFAULT_BRAND_COLOR);
   };

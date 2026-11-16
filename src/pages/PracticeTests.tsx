@@ -5,6 +5,7 @@ import {
   Flame, History as HistoryIcon, ListChecks, ChevronLeft, ChevronRight, BookOpen,
 } from "lucide-react";
 import { Shell } from "@/components/Shell";
+import { PortalBanner, BannerButton, BannerLink } from "@/components/PortalBanner";
 import { Skeleton, EmptyState, ErrorBanner } from "@/components/ui";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
@@ -45,35 +46,6 @@ function InfoTile({ icon: Icon, label, value }: { icon: typeof Clock; label: str
 const LIME = "var(--color-brand-500)";
 // Lime as text/icon colour: deeper olive in light mode (see --lime-text in index.css).
 const LIME_TEXT = "var(--lime-text)";
-
-function ProgressRing({ done, total }: { done: number; total: number }) {
-  const r = 52, c = 2 * Math.PI * r;
-  const dash = total ? (done / total) * c : 0;
-  return (
-    <div className="relative h-[128px] w-[128px] shrink-0">
-      <svg width="128" height="128" viewBox="0 0 128 128">
-        <circle cx="64" cy="64" r={r} fill="none" stroke="var(--card-2)" strokeWidth="8" />
-        {dash > 0 && (
-          <circle cx="64" cy="64" r={r} fill="none" stroke={LIME} strokeWidth="8" strokeLinecap="round"
-            strokeDasharray={`${dash} ${c - dash}`} transform="rotate(-90 64 64)" />
-        )}
-      </svg>
-      <div className="absolute inset-0 flex flex-col items-center justify-center">
-        <span className="text-2xl font-bold leading-none text-[var(--fg)]">{done}/{total}</span>
-        <span className="mt-1 text-[11px] text-[var(--muted)]">completed</span>
-      </div>
-    </div>
-  );
-}
-
-function HeroStat({ icon: Icon, label, value }: { icon: typeof Dumbbell; label: string; value: string | number }) {
-  return (
-    <div>
-      <p className="flex items-center gap-1.5 text-[11px] text-[var(--muted)]"><Icon className="h-3.5 w-3.5" /> {label}</p>
-      <p className="mt-1 text-xl font-bold leading-none text-[var(--fg)]">{value}</p>
-    </div>
-  );
-}
 
 function ago(iso: string) {
   const s = (Date.now() - new Date(iso).getTime()) / 1000;
@@ -132,12 +104,6 @@ export function PracticeTests() {
   const focus = continueItem ?? nextNotStarted ?? (items ?? [])[0] ?? null;
 
   const completedCount = useMemo(() => (items ?? []).filter((it) => it.lastScore !== null).length, [items]);
-  const avgScore = useMemo(() => {
-    const scored = (items ?? []).filter((it) => it.lastScore !== null);
-    if (scored.length === 0) return null;
-    return Math.round(scored.reduce((s, it) => s + it.lastScore!, 0) / scored.length);
-  }, [items]);
-  const totalQuestions = useMemo(() => (items ?? []).reduce((s, it) => s + it.exam.questionCount, 0), [items]);
 
   const filtered = useMemo(() => {
     let list = items ?? [];
@@ -166,7 +132,7 @@ export function PracticeTests() {
 
         {!items && !error && (
           <div className="mt-4 space-y-4">
-            <Skeleton className="h-[190px] rounded-[20px]" />
+            <Skeleton className="h-[340px] rounded-[28px]" />
             <Skeleton className="h-9 w-full rounded-lg" />
             {Array.from({ length: 4 }).map((_, i) => <Skeleton key={i} className="h-[92px] rounded-[16px]" />)}
           </div>
@@ -178,35 +144,16 @@ export function PracticeTests() {
 
         {items && items.length > 0 && (
           <>
-            {/* Hero: progress ring, greeting + what to pick up next, headline numbers */}
-            <div className="card flex flex-wrap items-center gap-x-8 gap-y-6 !shadow-none" style={{ borderRadius: 20, padding: "28px 32px" }}>
-              <ProgressRing done={completedCount} total={items.length} />
-              <div className="min-w-[240px] flex-1">
-                <p className="text-[11px] font-semibold uppercase tracking-wider" style={{ color: LIME_TEXT }}>Practice</p>
-                <h2 className="mt-1 text-2xl font-bold text-[var(--fg)]">Ready to practice, {firstName}?</h2>
-                {focus && (
-                  <p className="mt-1.5 text-sm text-[var(--muted)]">
-                    {continueItem ? "Pick up with" : nextNotStarted ? "Start with" : "Try again with"}{" "}
-                    <span className="font-semibold text-[var(--fg)]">{focus.exam.title}</span>
-                    {" "}— {t("prac.questions", { n: focus.exam.questionCount })}, about {focus.exam.durationMinutes} minutes.
-                  </p>
-                )}
-                <div className="mt-4 flex flex-wrap gap-2.5">
-                  {focus && (
-                    <button onClick={() => start(focus.registrationId)} disabled={starting === focus.registrationId} className="btn btn-primary !shadow-none">
-                      {starting === focus.registrationId ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />} {continueItem ? "Continue practice" : "Start practice"}
-                    </button>
-                  )}
-                  <Link to="/results" className="btn btn-outline"><HistoryIcon className="h-4 w-4" /> Past results</Link>
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-x-10 gap-y-5">
-                <HeroStat icon={TrendingUp} label="Average score" value={avgScore !== null ? `${avgScore}%` : "—"} />
-                <HeroStat icon={Flame} label="Streak" value={streak > 0 ? `${streak} day${streak === 1 ? "" : "s"}` : "—"} />
-                <HeroStat icon={FileText} label="Questions" value={totalQuestions} />
-                <HeroStat icon={HistoryIcon} label="Attempts" value={history?.length ?? 0} />
-              </div>
-            </div>
+            {/* Banner: the same look as the dashboard's, with what to pick up next */}
+            <PortalBanner chip="Ready to practice," title={firstName}
+              line={focus ? `${continueItem ? "Pick up with" : nextNotStarted ? "Start with" : "Try again with"} ${focus.exam.title}: ${t("prac.questions", { n: focus.exam.questionCount })}, about ${focus.exam.durationMinutes} minutes.` : "Pick a practice test below to get started."}>
+              {focus && (
+                <BannerButton onClick={() => start(focus.registrationId)} disabled={starting === focus.registrationId}>
+                  {starting === focus.registrationId ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />} {continueItem ? "Continue practice" : "Start practice"}
+                </BannerButton>
+              )}
+              <BannerLink to="/results">Past results</BannerLink>
+            </PortalBanner>
 
             <div className="mt-8 grid gap-6 lg:grid-cols-[minmax(0,1fr)_300px]">
               {/* Practice exams */}

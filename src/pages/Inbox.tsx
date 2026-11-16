@@ -6,6 +6,7 @@ import { AdminShell } from "@/components/AdminShell";
 import { PageHeader } from "@/components/PageHeader";
 import { api } from "@/lib/api";
 import { useT, type TFn } from "@/lib/i18n";
+import { INBOX_SEEN_EVENT } from "@/lib/useUnread";
 import { clsx } from "clsx";
 import { ContentSkeleton } from "@/components/Skeletons";
 
@@ -35,7 +36,7 @@ function InboxView() {
 
   const isUnread = (n: Notif) => !seen || (!!n.at && n.at > seen);
   const unreadCount = (items ?? []).filter(isUnread).length;
-  const markAll = () => { const t = new Date().toISOString(); try { localStorage.setItem(SEEN_KEY, t); } catch { /* ignore */ } setSeen(t); };
+  const markAll = () => { const t = new Date().toISOString(); try { localStorage.setItem(SEEN_KEY, t); } catch { /* ignore */ } setSeen(t); window.dispatchEvent(new Event(INBOX_SEEN_EVENT)); };
 
   return (
     <div className="fade-in max-w-[860px]">

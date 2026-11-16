@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { api } from "@/lib/api";
-import type { ExamListItem } from "@shared/types";
+import { useAuth } from "@/lib/auth";
+import { loadExams } from "@/lib/myData";
 
 const POLL_MS = 45_000;
 
@@ -11,13 +11,16 @@ const POLL_MS = 45_000;
  *  fetches; no new endpoint needed. */
 export function useExamLock(): boolean {
   const [locked, setLocked] = useState(false);
+  const userId = useAuth().user?.id;
 
   useEffect(() => {
+    if (!userId) return;
     let cancelled = false;
     const check = () => {
       if (document.hidden) return; // nobody is looking at this tab — no need to ask
-      api.get<{ items: ExamListItem[] }>("/exams")
-        .then((d) => { if (!cancelled) setLocked(d.items.some((it) => it.attempt?.status === "in_progress")); })
+      // Shared with the page itself (the dashboard, etc.): if it is already asking, this rides on that same request.
+      loadExams(userId)
+        .then((items) => { if (!cancelled) setLocked(items.some((it) => it.attempt?.status === "in_progress")); })
         .catch(() => {});
     };
     check();
@@ -26,7 +29,7 @@ export function useExamLock(): boolean {
     const id = setInterval(check, POLL_MS * (0.85 + Math.random() * 0.3));
     document.addEventListener("visibilitychange", check);
     return () => { cancelled = true; clearInterval(id); document.removeEventListener("visibilitychange", check); };
-  }, []);
+  }, [userId]);
 
   return locked;
 }

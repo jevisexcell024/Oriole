@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import {
   Filter, Search, X, Download, Eye, Bookmark, BookmarkCheck, Share2, Star, History, BookOpenCheck, Loader2,
   BookOpen, NotebookPen, FileQuestion, Video, Music, ClipboardList, FlaskConical, GraduationCap, Newspaper,
   Presentation, Code2, FolderArchive, Link2, Library as LibraryIcon, ScrollText, ListTree, MoreHorizontal,
-  LayoutGrid, ChevronDown, Check,
+  ChevronRight, ChevronDown, ArrowRight,
 } from "lucide-react";
 import DOMPurify from "dompurify";
 import { Shell } from "@/components/Shell";
@@ -11,6 +11,7 @@ import { Skeleton, EmptyState, ErrorBanner } from "@/components/ui";
 import { BookCover } from "@/components/BookCover";
 import { api } from "@/lib/api";
 import { useExamLock } from "@/lib/examLock";
+import { FOREST, CREAM, SUNSHINE, SHADOW } from "@/lib/portalPalette";
 import type { Book, ResourceType, ResourceVersion } from "@shared/types";
 import { RESOURCE_TYPES } from "@shared/types";
 import { clsx } from "clsx";
@@ -19,7 +20,6 @@ import { ContentSkeleton } from "@/components/Skeletons";
 const LIME = "var(--color-brand-500)";
 // Lime as text/icon colour: deeper olive in light mode (see --lime-text in index.css).
 const LIME_TEXT = "var(--lime-text)";
-const LIME_TINT = "color-mix(in oklch, var(--color-brand-500) 45%, transparent)";
 
 const TYPE_ICON: Record<ResourceType, typeof BookOpen> = {
   "Textbook": BookOpen, "Lecture Notes": NotebookPen, "Past Questions": FileQuestion, "Video": Video, "Audio": Music,
@@ -28,84 +28,6 @@ const TYPE_ICON: Record<ResourceType, typeof BookOpen> = {
   "eBook": LibraryIcon, "Policy Document": ScrollText, "Course Outline": ListTree, "Other": MoreHorizontal,
 };
 
-/** Accent hue (oklch) per category, so the rail reads at a glance instead of
- *  as one run of identical pills. Icon colour is the same hue at a readable
- *  lightness on both themes; the tile fill is a faint wash of it. */
-const TYPE_HUE: Record<ResourceType, number> = {
-  "Textbook": 250, "Lecture Notes": 200, "Past Questions": 30, "Video": 15, "Audio": 310,
-  "Assignment Guide": 75, "Lab Manual": 160, "Research Paper": 285, "Journal": 55,
-  "Presentation": 45, "Source Code": 145, "ZIP Resources": 95, "External Link": 220,
-  "eBook": 270, "Policy Document": 350, "Course Outline": 180, "Other": 110,
-};
-const COLLAPSED_CATEGORIES = 7;
-
-/** Category browser: one card per resource type with its icon and live count.
- *  Empty categories are hidden (the active one always stays), and the rail
- *  collapses to the first row until "Show all" is pressed. */
-function CategoryRail({ value, onChange, counts, total }: {
-  value: ResourceType | "All"; onChange: (v: ResourceType | "All") => void;
-  counts: Partial<Record<ResourceType, number>> | null; total: number | null;
-}) {
-  const [expanded, setExpanded] = useState(false);
-  const types = useMemo(
-    () => (RESOURCE_TYPES as readonly ResourceType[])
-      .filter((rt) => !counts || (counts[rt] ?? 0) > 0 || rt === value)
-      .sort((a, b) => (counts?.[b] ?? 0) - (counts?.[a] ?? 0)),
-    [counts, value],
-  );
-  const needsToggle = types.length > COLLAPSED_CATEGORIES;
-  // Keep the selected category visible even while collapsed.
-  const visible = useMemo(() => {
-    if (expanded || !needsToggle) return types;
-    const head = types.slice(0, COLLAPSED_CATEGORIES);
-    if (value !== "All" && !head.includes(value)) head[COLLAPSED_CATEGORIES - 1] = value;
-    return head;
-  }, [expanded, needsToggle, types, value]);
-
-  const Tile = ({ k, label, Icon, hue, count }: { k: ResourceType | "All"; label: string; Icon: typeof BookOpen; hue: number | null; count: number | null }) => {
-    const on = value === k;
-    const ink = hue === null ? "var(--lime-text)" : `oklch(0.58 0.16 ${hue})`;
-    const wash = hue === null ? "color-mix(in oklch, var(--color-brand-500) 18%, transparent)" : `oklch(0.72 0.14 ${hue} / 0.16)`;
-    return (
-      <button type="button" onClick={() => onChange(k)} aria-pressed={on}
-        className="group relative flex items-center gap-3 rounded-2xl border p-3 text-left transition hover:-translate-y-0.5 hover:border-[var(--border-strong)]"
-        style={{
-          background: on ? "color-mix(in oklch, var(--color-brand-500) 12%, var(--card))" : "var(--card)",
-          borderColor: on ? LIME : "var(--border)",
-        }}>
-        <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl" style={{ background: wash, color: ink }}>
-          <Icon className="h-5 w-5" />
-        </span>
-        <span className="min-w-0 flex-1">
-          <span className="block truncate text-[13px] font-semibold text-[var(--fg)]">{label}</span>
-          <span className="block text-[11px] text-[var(--muted)]">{count === null ? " " : `${count} ${count === 1 ? "resource" : "resources"}`}</span>
-        </span>
-        {on && <span className="absolute right-2 top-2 flex h-4 w-4 items-center justify-center rounded-full" style={{ background: LIME, color: "var(--brand-ink)" }}><Check className="h-3 w-3" /></span>}
-      </button>
-    );
-  };
-
-  return (
-    <div className="mt-5">
-      <div className="mb-2.5 flex items-center justify-between">
-        <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[var(--muted)]">Browse by category</p>
-        {needsToggle && (
-          <button type="button" onClick={() => setExpanded((e) => !e)}
-            className="inline-flex items-center gap-1 text-xs font-semibold" style={{ color: LIME_TEXT }}>
-            {expanded ? "Show less" : `Show all ${types.length}`}
-            <ChevronDown className={clsx("h-3.5 w-3.5 transition-transform", expanded && "rotate-180")} />
-          </button>
-        )}
-      </div>
-      <div className="grid gap-2.5" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 200px), 1fr))" }}>
-        <Tile k="All" label="All resources" Icon={LayoutGrid} hue={null} count={total} />
-        {visible.map((rt) => (
-          <Tile key={rt} k={rt} label={rt} Icon={TYPE_ICON[rt] ?? MoreHorizontal} hue={TYPE_HUE[rt] ?? 110} count={counts ? (counts[rt] ?? 0) : null} />
-        ))}
-      </div>
-    </div>
-  );
-}
 function fmtBytes(n?: number | null) {
   if (!n) return null;
   if (n < 1024) return `${n} B`;
@@ -144,23 +66,82 @@ function pagesLeft(book: Book, progress: Progress | null) {
   return Math.max(0, book.totalPages - (progress?.currentPage ?? 0));
 }
 
+// ── The page: a search bar, shelves of resources on the left, and what is yours on the right ──────────────────────────
+
+const CARD = { background: "var(--card)", border: "1px solid var(--border)", boxShadow: SHADOW } as const;
+const SORT_LABEL: Record<string, string> = { newest: "Newest", popular: "Most popular", downloads: "Most downloaded", rating: "Top rated" };
+
+/** Five small stars, filled to the average rating, then the number. */
+function Stars({ value, count }: { value: number; count: number }) {
+  if (!count) return <span className="text-[11px]" style={{ color: "var(--muted)" }}>No ratings yet</span>;
+  const filled = Math.round(value);
+  return (
+    <span className="inline-flex items-center gap-1">
+      <span className="inline-flex" aria-hidden="true">
+        {[1, 2, 3, 4, 5].map((i) => <Star key={i} className="h-3 w-3" style={{ color: i <= filled ? SUNSHINE : "var(--border-strong)", fill: i <= filled ? SUNSHINE : "transparent" }} />)}
+      </span>
+      <span className="text-[11px] font-bold" style={{ color: "var(--fg)" }}>{value.toFixed(1)}</span>
+      <span className="sr-only">out of 5 from {count} rating{count === 1 ? "" : "s"}</span>
+    </span>
+  );
+}
+
+/** A cover with its title and author under it, as one clickable tile. (A div, not a button: the cover has its own Read button.) */
+function CoverTile({ it, width, rating, onOpen }: { it: Item; width: number; rating?: boolean; onOpen: () => void }) {
+  const { book } = it;
+  const key = (e: KeyboardEvent) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onOpen(); } };
+  return (
+    <div role="button" tabIndex={0} onClick={onOpen} onKeyDown={key} className="group shrink-0 cursor-pointer text-start outline-none focus-visible:ring-2 focus-visible:ring-[var(--forest)]" style={{ width }}>
+      <BookCover title={book.title} coverImage={book.coverImage} progressPercent={it.progress ? pct(book, it.progress) : null} onRead={onOpen} />
+      <p className="mt-2 line-clamp-2 text-[13px] font-bold leading-snug" style={{ color: "var(--fg)" }}>{book.title}</p>
+      <p className="truncate text-[11px]" style={{ color: "var(--muted)" }}>{book.author || book.course || book.resourceType}</p>
+      {rating && <div className="mt-1"><Stars value={it.avgRating} count={it.ratingCount} /></div>}
+    </div>
+  );
+}
+
+/** A card with a row of covers that scrolls sideways; the round button at the right edge moves along it. */
+function Shelf({ title, onViewAll, children }: { title: string; onViewAll?: () => void; children: ReactNode }) {
+  const row = useRef<HTMLDivElement>(null);
+  return (
+    <section className="rounded-[24px] p-5" style={CARD}>
+      <div className="flex items-center justify-between gap-3">
+        <h2 className="text-[17px] font-extrabold" style={{ color: "var(--fg)" }}>{title}</h2>
+        {onViewAll && <button onClick={onViewAll} className="inline-flex items-center gap-1 text-[12px] font-bold hover:opacity-70" style={{ color: "var(--fg)" }}>View all <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" /></button>}
+      </div>
+      <div className="relative mt-4">
+        <div ref={row} className="scrollbar-none flex gap-4 overflow-x-auto scroll-smooth pb-1 pr-12">{children}</div>
+        <button onClick={() => row.current?.scrollBy({ left: Math.max(240, row.current.clientWidth * 0.8), behavior: "smooth" })} aria-label={`Scroll ${title}`}
+          className="absolute right-0 top-[34%] flex h-9 w-9 items-center justify-center rounded-full transition-opacity hover:opacity-90" style={{ background: FOREST, color: CREAM }}>
+          <ChevronRight className="h-4 w-4" aria-hidden="true" />
+        </button>
+      </div>
+    </section>
+  );
+}
+
+function SideCard({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <section className="rounded-[24px] p-5" style={CARD}>
+      <h2 className="text-[17px] font-extrabold" style={{ color: "var(--fg)" }}>{title}</h2>
+      <div className="mt-4">{children}</div>
+    </section>
+  );
+}
+
 export function Library() {
   const examLocked = useExamLock();
-  const [items, setItems] = useState<Item[] | null>(null);
+  const [items, setItems] = useState<Item[] | null>(null);   // what the current search / category / sort gives
+  const [all, setAll] = useState<Item[] | null>(null);       // everything the student can see: feeds the shelves and the counts
   const [error, setError] = useState<string | null>(null);
   const [type, setType] = useState<ResourceType | "All">("All");
   const [q, setQ] = useState("");
   const [sort, setSort] = useState<"newest" | "popular" | "downloads" | "rating">("newest");
   const [active, setActive] = useState<Item | null>(null);
-  // Per-category counts come from one unfiltered request, so they stay put while a filter is applied.
-  const [counts, setCounts] = useState<{ byType: Partial<Record<ResourceType, number>>; total: number } | null>(null);
-  useEffect(() => {
-    api.get<{ items: Item[] }>("/books").then((d) => {
-      const byType: Partial<Record<ResourceType, number>> = {};
-      for (const it of d.items) byType[it.book.resourceType] = (byType[it.book.resourceType] ?? 0) + 1;
-      setCounts({ byType, total: d.items.length });
-    }).catch(() => {});
-  }, []);
+  const results = useRef<HTMLElement>(null);
+
+  const loadAll = () => { api.get<{ items: Item[] }>("/books").then((d) => setAll(d.items)).catch(() => {}); };
+  useEffect(() => { loadAll(); }, []);
 
   const load = () => {
     const params = new URLSearchParams();
@@ -170,16 +151,36 @@ export function Library() {
     api.get<{ items: Item[] }>(`/books?${params.toString()}`).then((d) => setItems(d.items)).catch((e) => setError(e.message));
   };
   useEffect(() => { const t = setTimeout(load, 250); return () => clearTimeout(t); }, [q, type, sort]);
+  const changed = () => { load(); loadAll(); };
+  const showResults = () => results.current?.scrollIntoView({ behavior: "smooth", block: "start" });
 
-  const continueReading = useMemo(
-    () => (items ?? []).filter((it) => it.progress && it.progress.currentPage > 0 && it.progress.currentPage < it.book.totalPages),
-    [items],
+  // How many resources there are in each category, for the drop-down.
+  const counts = useMemo(() => {
+    const byType: Partial<Record<ResourceType, number>> = {};
+    for (const it of all ?? []) byType[it.book.resourceType] = (byType[it.book.resourceType] ?? 0) + 1;
+    return byType;
+  }, [all]);
+  const categories = useMemo(
+    () => (RESOURCE_TYPES as readonly ResourceType[]).filter((rt) => (counts[rt] ?? 0) > 0 || rt === type).sort((a, b) => (counts[b] ?? 0) - (counts[a] ?? 0)),
+    [counts, type],
   );
+
+  const shelves = useMemo(() => {
+    const list = all ?? [];
+    const by = (f: (it: Item) => number) => [...list].sort((a, b) => f(b) - f(a));
+    return {
+      trending: by((it) => it.book.viewCount + it.book.downloadCount).slice(0, 10),
+      newest: by((it) => new Date(it.book.createdAt).getTime()).slice(0, 10),
+      continueReading: list.filter((it) => it.progress && it.progress.currentPage > 0 && it.progress.currentPage < it.book.totalPages).slice(0, 6),
+      favourites: list.filter((it) => it.bookmarked).slice(0, 8),
+      topRated: by((it) => it.avgRating).filter((it) => it.ratingCount > 0).slice(0, 4),
+    };
+  }, [all]);
 
   if (examLocked) {
     return (
       <Shell>
-        <div className="fade-in" style={{ background: "var(--bg)", margin: "-1.5rem", padding: "1.5rem", minHeight: "calc(100vh - 69px)" }}>
+        <div className="fade-in">
           <EmptyState className="mt-6" icon={X} title="Unavailable right now"
             hint="The library is disabled while you have an exam in progress. It'll be back once you submit." />
         </div>
@@ -187,89 +188,153 @@ export function Library() {
     );
   }
 
+  const filtered = q.trim() !== "" || type !== "All";
+  const empty = "text-[13px]";
+
   return (
     <Shell>
-      <div className="fade-in -m-4 sm:-m-6" style={{ background: "var(--bg)", minHeight: "calc(100vh - 69px)" }}>
-        {error && <ErrorBanner className="m-6">{error}</ErrorBanner>}
+      <div className="fade-in space-y-5">
+        {error && <ErrorBanner>{error}</ErrorBanner>}
+
+        {/* Search: words, a category, and the button */}
+        <form onSubmit={(e) => { e.preventDefault(); load(); showResults(); }} className="flex flex-wrap items-center gap-2 rounded-[28px] p-2 pl-5 sm:flex-nowrap sm:rounded-full" style={CARD} role="search">
+          <Search className="h-[18px] w-[18px] shrink-0" style={{ color: "var(--muted)" }} aria-hidden="true" />
+          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search by title, author, course or tag"
+            className="h-10 min-w-[200px] flex-1 bg-transparent text-sm outline-none placeholder:text-[var(--muted)]" style={{ color: "var(--fg)" }} aria-label="Search the library" />
+          <span className="hidden h-6 w-px sm:block" style={{ background: "var(--border-strong)" }} aria-hidden="true" />
+          <label className="relative inline-flex items-center">
+            <span className="sr-only">Category</span>
+            <select value={type} onChange={(e) => setType(e.target.value as ResourceType | "All")} className="h-10 cursor-pointer appearance-none bg-transparent pl-2 pr-8 text-sm font-semibold outline-none" style={{ color: "var(--fg)" }}>
+              <option value="All">All categories{all ? ` (${all.length})` : ""}</option>
+              {categories.map((rt) => <option key={rt} value={rt}>{rt} ({counts[rt] ?? 0})</option>)}
+            </select>
+            <ChevronDown className="pointer-events-none absolute right-2 h-4 w-4" style={{ color: "var(--muted)" }} aria-hidden="true" />
+          </label>
+          <button type="submit" className="btn btn-primary h-10 rounded-full px-7 !shadow-none">Search</button>
+        </form>
 
         {!items && !error && (
-          <div className="p-8">
-            <Skeleton className="h-[220px] w-full rounded-2xl" />
-            <Skeleton className="mt-8 h-8 w-40" />
-            <div className="mt-4 grid grid-cols-6 gap-4">
-              {Array.from({ length: 6 }).map((_, i) => <Skeleton key={i} className="aspect-[3/4] w-full rounded-xl" />)}
+          <div className="grid grid-cols-1 gap-5 min-[1200px]:grid-cols-[minmax(0,1fr)_340px]">
+            <div className="space-y-5">
+              <Skeleton className="h-[330px] w-full rounded-[24px]" />
+              <Skeleton className="h-[250px] w-full rounded-[24px]" />
+            </div>
+            <div className="space-y-5">
+              <Skeleton className="h-[260px] w-full rounded-[24px]" />
+              <Skeleton className="h-[200px] w-full rounded-[24px]" />
             </div>
           </div>
         )}
 
         {items && (
-          <>
-            {/* Section 1 — Continue reading */}
-            {continueReading.length > 0 && (
-              <div style={{ background: "var(--card-2)", padding: "24px 32px" }}>
-                <div className="flex items-center justify-between">
-                  <h2 className="text-base font-bold text-[var(--fg)]">Continue reading</h2>
-                </div>
-                <div className="mt-4 flex items-stretch gap-3 overflow-x-auto pb-1">
-                  {continueReading.map((it) => (
-                    <button key={it.book.id} onClick={() => setActive(it)}
-                      className="flex shrink-0 items-center gap-3 rounded-xl p-3 text-left transition hover:border-[var(--border-strong)]"
-                      style={{ width: 210, height: 88, background: "var(--card-2)", border: "1px solid var(--border)" }}>
-                      <BookCover variant="mini" title={it.book.title} coverImage={it.book.coverImage} />
-                      <div className="min-w-0 flex-1">
-                        <p className="truncate text-xs font-semibold text-[var(--fg)]">{it.book.title}</p>
-                        <p className="truncate text-xs text-[var(--muted)]">{it.book.author}</p>
-                        <div className="mt-1.5 h-[2px] w-full rounded-full" style={{ background: "var(--border)" }}>
-                          <div className="h-full rounded-full" style={{ width: `${pct(it.book, it.progress)}%`, background: LIME_TINT }} />
-                        </div>
-                        <p className="mt-1 text-[10px] text-[var(--muted)]">{pct(it.book, it.progress)}% · {pagesLeft(it.book, it.progress)} pages left</p>
-                      </div>
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {/* Section 2 — Library */}
-            <div style={{ padding: "24px 32px" }}>
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <h2 style={{ fontFamily: "'Manrope', sans-serif", fontSize: 20, fontWeight: 600 }} className="text-[var(--fg)]">Library</h2>
-                <div className="flex items-center gap-2">
-                  <div className="flex items-center gap-1.5 rounded-full px-3 py-1.5" style={{ background: "var(--card-2)" }}>
-                    <Search className="h-3.5 w-3.5 text-[var(--muted)]" />
-                    <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search title, author, course, tags…"
-                      className="w-48 bg-transparent text-xs text-[var(--fg)] outline-none placeholder:text-[var(--muted)]" />
-                  </div>
-                  <select value={sort} onChange={(e) => setSort(e.target.value as typeof sort)}
-                    className="rounded-full border-none px-3 py-1.5 text-xs font-medium text-[var(--muted)] outline-none" style={{ background: "var(--card-2)" }}>
-                    <option value="newest">Newest</option>
-                    <option value="popular">Most popular</option>
-                    <option value="downloads">Most downloaded</option>
-                    <option value="rating">Top rated</option>
-                  </select>
-                </div>
-              </div>
-
-              {/* Category browser */}
-              <CategoryRail value={type} onChange={setType} counts={counts?.byType ?? null} total={counts?.total ?? null} />
-
-              {/* Grid */}
-              {items.length === 0 ? (
-                <EmptyState className="mt-8" icon={Filter} title="No resources found" hint="Try a different search or filter." />
-              ) : (
-                <div className="mt-5 grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
-                  {items.map((it) => (
-                    <ResourceCard key={it.book.id} item={it} onOpen={() => setActive(it)} onChanged={load} />
-                  ))}
-                </div>
+          <div className="grid grid-cols-1 gap-5 min-[1200px]:grid-cols-[minmax(0,1fr)_340px]">
+            <div className="min-w-0 space-y-5">
+              {/* Trending and newly added shelves */}
+              {all && all.length > 0 && !filtered && (
+                <>
+                  <Shelf title="Trending Resources" onViewAll={() => { setSort("popular"); showResults(); }}>
+                    {shelves.trending.map((it) => <CoverTile key={it.book.id} it={it} width={132} rating onOpen={() => setActive(it)} />)}
+                  </Shelf>
+                  <Shelf title="Newly Added" onViewAll={() => { setSort("newest"); showResults(); }}>
+                    {shelves.newest.map((it) => <CoverTile key={it.book.id} it={it} width={104} onOpen={() => setActive(it)} />)}
+                  </Shelf>
+                </>
               )}
+
+              {/* Everything, or the search results */}
+              <section ref={results} className="scroll-mt-4 rounded-[24px] p-5" style={CARD}>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <h2 className="text-[17px] font-extrabold" style={{ color: "var(--fg)" }}>
+                    {filtered ? `Results${q.trim() ? ` for “${q.trim()}”` : ""}${type !== "All" ? ` in ${type}` : ""}` : "All Resources"}
+                    <span className="ml-2 text-[12px] font-semibold" style={{ color: "var(--muted)" }}>{items.length}</span>
+                  </h2>
+                  <div className="flex items-center gap-2">
+                    {filtered && <button onClick={() => { setQ(""); setType("All"); }} className="inline-flex items-center gap-1 rounded-full border px-3 py-1.5 text-[12px] font-semibold hover:bg-[var(--card-2)]" style={{ borderColor: "var(--border-strong)", color: "var(--fg)" }}>Clear <X className="h-3.5 w-3.5" aria-hidden="true" /></button>}
+                    <select value={sort} onChange={(e) => setSort(e.target.value as typeof sort)} aria-label="Sort"
+                      className="rounded-full border px-3 py-1.5 text-[12px] font-semibold outline-none" style={{ background: "var(--card)", borderColor: "var(--border-strong)", color: "var(--fg)" }}>
+                      {Object.entries(SORT_LABEL).map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+                    </select>
+                  </div>
+                </div>
+                {items.length === 0 ? (
+                  <EmptyState className="mt-6" icon={Filter} title="No resources found" hint="Try a different search or category." />
+                ) : (
+                  <div className="mt-5 grid grid-cols-2 gap-4 sm:grid-cols-3 xl:grid-cols-4">
+                    {items.map((it) => <ResourceCard key={it.book.id} item={it} onOpen={() => setActive(it)} onChanged={changed} />)}
+                  </div>
+                )}
+              </section>
             </div>
-          </>
+
+            {/* What is yours */}
+            <aside className="min-w-0 space-y-5">
+              <SideCard title="Continue Reading">
+                {shelves.continueReading.length === 0 ? (
+                  <p className={empty} style={{ color: "var(--muted)" }}>Nothing in progress yet. Open a resource and it will wait for you here.</p>
+                ) : (
+                  <ul className="space-y-3">
+                    {shelves.continueReading.slice(0, 4).map((it) => (
+                      <li key={it.book.id}>
+                        <button onClick={() => setActive(it)} className="flex w-full items-center gap-3 rounded-2xl p-2 text-start transition-colors hover:bg-[var(--card-2)]">
+                          <BookCover variant="mini" title={it.book.title} coverImage={it.book.coverImage} />
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate text-[13px] font-bold" style={{ color: "var(--fg)" }}>{it.book.title}</span>
+                            <span className="block truncate text-[11px]" style={{ color: "var(--muted)" }}>{it.book.author || it.book.course}</span>
+                            <span className="mt-1.5 block h-1.5 overflow-hidden rounded-full" style={{ background: "var(--card-2)" }}>
+                              <span className="block h-full rounded-full" style={{ width: `${pct(it.book, it.progress)}%`, background: FOREST }} />
+                            </span>
+                            <span className="mt-1 block text-[10px]" style={{ color: "var(--muted)" }}>{pct(it.book, it.progress)}% · {pagesLeft(it.book, it.progress)} pages left</span>
+                          </span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </SideCard>
+
+              <SideCard title="Favourites">
+                {shelves.favourites.length === 0 ? (
+                  <p className={empty} style={{ color: "var(--muted)" }}>Bookmark a resource and it will be kept here.</p>
+                ) : (
+                  <div className="grid grid-cols-4 gap-3">
+                    {shelves.favourites.map((it) => (
+                      // A div, not a button: the cover has its own Read button when hovered, and a button can't sit inside a button.
+                      <div key={it.book.id} role="button" tabIndex={0} onClick={() => setActive(it)} title={it.book.title}
+                        onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setActive(it); } }}
+                        className="min-w-0 cursor-pointer text-start outline-none focus-visible:ring-2 focus-visible:ring-[var(--forest)]">
+                        <BookCover title={it.book.title} coverImage={it.book.coverImage} onRead={() => setActive(it)} />
+                        <span className="mt-1.5 block truncate text-[11px] font-semibold" style={{ color: "var(--fg)" }}>{it.book.title}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </SideCard>
+
+              {shelves.topRated.length > 0 && (
+                <SideCard title="Top Rated">
+                  <ul className="space-y-3">
+                    {shelves.topRated.map((it) => (
+                      <li key={it.book.id}>
+                        <button onClick={() => setActive(it)} className="flex w-full items-center gap-3 rounded-2xl p-2 text-start transition-colors hover:bg-[var(--card-2)]">
+                          <BookCover variant="mini" title={it.book.title} coverImage={it.book.coverImage} />
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate text-[13px] font-bold" style={{ color: "var(--fg)" }}>{it.book.title}</span>
+                            <span className="block truncate text-[11px]" style={{ color: "var(--muted)" }}>{it.book.author || it.book.course}</span>
+                            <span className="mt-1 block"><Stars value={it.avgRating} count={it.ratingCount} /></span>
+                          </span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </SideCard>
+              )}
+            </aside>
+          </div>
         )}
       </div>
 
       {active && (
-        <ResourceDetailModal item={active} onClose={() => setActive(null)} onChanged={() => { load(); }} />
+        <ResourceDetailModal item={active} onClose={() => setActive(null)} onChanged={changed} />
       )}
     </Shell>
   );

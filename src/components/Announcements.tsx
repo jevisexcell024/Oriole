@@ -45,7 +45,7 @@ export function NotificationsBell() {
   return (
     <div className="relative">
       <button onClick={toggle} title="Announcements"
-        className="relative rounded-lg p-2 text-[var(--muted)] hover:bg-white/[0.04] hover:text-[var(--fg)]">
+        className="relative flex h-11 w-11 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--card)] text-[var(--muted)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--fg)]">
         <Bell className="h-5 w-5" />
         {unread > 0 && (
           <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-500 px-1 text-[10px] font-bold text-white">{unread}</span>

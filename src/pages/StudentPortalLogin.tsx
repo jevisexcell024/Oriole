@@ -55,7 +55,11 @@ export function StudentPortalLogin() {
 
   // Is Microsoft sign-in switched on? And did we just come back from a failed attempt?
   useEffect(() => {
-    api.get<{ microsoft: boolean }>("/auth/sso/config").then((d) => setMsSso(d.microsoft)).catch(() => {});
+    // Local development only: open /portal?ms=1 to preview the Microsoft button without configuring Microsoft sign-in.
+    // Only works when the page is served from localhost.
+    const preview = window.location.hostname === "localhost" && new URLSearchParams(window.location.search).get("ms") === "1";
+    if (preview) setMsSso(true);
+    api.get<{ microsoft: boolean }>("/auth/sso/config").then((d) => setMsSso(d.microsoft || preview)).catch(() => {});
     const code = new URLSearchParams(window.location.search).get("sso_error");
     if (code) {
       setError(SSO_ERRORS[code] ?? SSO_ERRORS.failed);
@@ -116,7 +120,7 @@ export function StudentPortalLogin() {
   const label = "mb-1.5 block text-xs font-semibold uppercase tracking-wide text-[#565B47]";
 
   return (
-    <div className="force-light relative flex min-h-screen items-center justify-center overflow-hidden p-4 sm:p-8">
+    <div className="force-light relative flex min-h-screen items-center justify-center overflow-hidden p-3 sm:p-6">
       {/* Full-bleed artwork, blurred, behind the card */}
       <img src={ART} alt="" aria-hidden="true" className="absolute inset-0 h-full w-full scale-125 object-cover blur-2xl" />
       <div className="absolute inset-0 bg-black/10" aria-hidden="true" />
@@ -126,13 +130,13 @@ export function StudentPortalLogin() {
       <div className={`relative z-10 grid w-full max-w-[920px] grid-cols-1 overflow-hidden rounded-[28px] bg-[#F7F5F0] ${pageText} md:grid-cols-[1fr_1.05fr]`}>
         {/* Left — the illustration, on its own rounded panel (uncropped) */}
         <div className="hidden p-2.5 md:block">
-          <div className="flex h-full min-h-[640px] w-full items-center justify-center rounded-[20px] bg-[#E9EADF] p-6">
-            <img src="/student-portal.png" alt="" className="max-h-full w-full max-w-[400px] object-contain" />
+          <div className="flex h-full min-h-[480px] w-full items-center justify-center rounded-[20px] bg-[#E9EADF] p-6">
+            <img src="/student-portal.png" alt="" className="max-h-full w-full max-w-[360px] object-contain" />
           </div>
         </div>
 
         {/* Right — brand, then heading + form, then a quiet footer */}
-        <div className="flex min-h-[640px] flex-col px-7 py-8 sm:px-12">
+        <div className="flex flex-col px-7 py-6 sm:px-12">
           {/* Brand */}
           <div className="flex items-center gap-3">
             <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-white p-1.5"><BrandMark className="h-full w-full object-contain" /></span>
@@ -140,29 +144,29 @@ export function StudentPortalLogin() {
           </div>
 
           {/* Heading + form */}
-          <div className="flex flex-1 flex-col justify-center py-10">
+          <div className="flex flex-1 flex-col justify-center py-5">
             {forgot ? (
               sent ? (
                 <>
                   <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-brand-500/15 text-[#5f7d0a]"><MailCheck className="h-6 w-6" /></span>
-                  <h1 className="mt-5 text-[32px] font-extrabold leading-[1.15] tracking-tight">Check your email</h1>
+                  <h1 className="mt-5 text-[28px] font-extrabold leading-[1.15] tracking-tight [@media(max-height:720px)]:text-2xl">Check your email</h1>
                   <p className="mt-2 text-sm leading-relaxed text-[#565B47]">If there is a student account for <span className="font-semibold text-[#1B1D12]">{email.trim()}</span>, we have sent a link to choose a new password. It works once and expires in 1 hour.</p>
                   <button type="button" onClick={() => { setForgot(false); setSent(false); setError(null); }}
-                    className="btn btn-primary mt-8 h-12 w-full rounded-full shadow-none">Back to sign in</button>
+                    className="btn btn-primary mt-8 h-11 w-full rounded-full shadow-none">Back to sign in</button>
                 </>
               ) : (
                 <>
                   <p className="text-xs font-semibold uppercase tracking-[0.16em] text-[#565B47]">Student portal</p>
-                  <h1 className="mt-2 text-[32px] font-extrabold leading-[1.15] tracking-tight">Reset your password</h1>
+                  <h1 className="mt-2 text-[28px] font-extrabold leading-[1.15] tracking-tight [@media(max-height:720px)]:text-2xl">Reset your password</h1>
                   <p className="mt-2 text-sm leading-relaxed text-[#565B47]">Enter the email for your student account and we will send you a link to choose a new password.</p>
-                  <form onSubmit={sendReset} className="mt-8 space-y-5">
+                  <form onSubmit={sendReset} className="mt-6 space-y-4">
                     <div>
                       <label htmlFor="portal-reset-email" className={label}>{t("auth.email")}</label>
-                      <input id="portal-reset-email" className={`${field} px-4 py-3`} type="email" value={email} onChange={(e) => setEmail(e.target.value)}
+                      <input id="portal-reset-email" className={`${field} px-4 py-2.5`} type="email" value={email} onChange={(e) => setEmail(e.target.value)}
                         placeholder="you@institution.edu" autoComplete="username" autoFocus required />
                     </div>
                     {error && <div role="alert" className="rounded-lg bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-700">{error}</div>}
-                    <button type="submit" disabled={busy || !email.trim()} className="btn btn-primary h-12 w-full rounded-full shadow-none">
+                    <button type="submit" disabled={busy || !email.trim()} className="btn btn-primary h-11 w-full rounded-full shadow-none">
                       {busy ? <><Loader2 className="h-4 w-4 animate-spin" /> Sending…</> : <>Send reset link <ArrowRight className="h-4 w-4" /></>}
                     </button>
                     <button type="button" onClick={() => { setForgot(false); setError(null); }}
@@ -172,16 +176,16 @@ export function StudentPortalLogin() {
               )
             ) : twoFA ? (
               <>
-                <h1 className="text-[32px] font-extrabold leading-[1.15] tracking-tight">{t("auth.2faTitle")}</h1>
+                <h1 className="text-[28px] font-extrabold leading-[1.15] tracking-tight [@media(max-height:720px)]:text-2xl">{t("auth.2faTitle")}</h1>
                 <p className="mt-2 text-sm leading-relaxed text-[#565B47]">{t("auth.2faSubtitle")}</p>
-                <form onSubmit={verifyCode} className="mt-8 space-y-5">
+                <form onSubmit={verifyCode} className="mt-6 space-y-4">
                   <div>
                     <label htmlFor="portal-code" className={label}>{t("auth.authCode")}</label>
                     <input id="portal-code" className={`${field} px-4 py-3 text-center text-lg tracking-[0.4em]`} value={code} onChange={(e) => setCode(e.target.value)}
                       placeholder="123456" inputMode="numeric" autoComplete="one-time-code" autoFocus />
                   </div>
                   {error && <div role="alert" className="rounded-lg bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-700">{error}</div>}
-                  <button type="submit" disabled={busy} className="btn btn-primary h-12 w-full rounded-full shadow-none">
+                  <button type="submit" disabled={busy} className="btn btn-primary h-11 w-full rounded-full shadow-none">
                     {busy ? <><Loader2 className="h-4 w-4 animate-spin" /> {t("auth.verifying")}</> : <>{t("auth.verify")} <ArrowRight className="h-4 w-4" /></>}
                   </button>
                   <button type="button" onClick={() => { setTwoFA(false); setCode(""); setError(null); }}
@@ -191,13 +195,13 @@ export function StudentPortalLogin() {
             ) : (
               <>
                 <p className="text-xs font-semibold uppercase tracking-[0.16em] text-[#565B47]">Student portal</p>
-                <h1 className="mt-2 text-[32px] font-extrabold leading-[1.15] tracking-tight">Where your exams come together</h1>
-                <p className="mt-2 text-sm leading-relaxed text-[#565B47]">Sign in to see your exams, results and certificates.</p>
+                <h1 className="mt-2 text-[28px] font-extrabold leading-[1.15] tracking-tight [@media(max-height:720px)]:text-2xl">Where your exams come together</h1>
+                <p className="mt-2 text-sm leading-relaxed text-[#565B47] [@media(max-height:720px)]:hidden">Sign in to see your exams, results and certificates.</p>
 
-                <form onSubmit={submit} className="mt-8 space-y-5">
+                <form onSubmit={submit} className="mt-6 space-y-4">
                   <div>
                     <label htmlFor="portal-email" className={label}>{t("auth.email")}</label>
-                    <input id="portal-email" className={`${field} px-4 py-3`} value={email} onChange={(e) => setEmail(e.target.value)}
+                    <input id="portal-email" className={`${field} px-4 py-2.5`} value={email} onChange={(e) => setEmail(e.target.value)}
                       placeholder="you@institution.edu" autoComplete="username" autoFocus />
                   </div>
                   <div>
@@ -206,7 +210,7 @@ export function StudentPortalLogin() {
                       <button type="button" onClick={() => { setForgot(true); setError(null); }} className="text-xs font-semibold text-[#565B47] hover:text-[#1B1D12] hover:underline">{t("auth.forgot")}</button>
                     </div>
                     <div className="relative">
-                      <input id="portal-password" className={`${field} py-3 pl-4 pr-11`} type={showPw ? "text" : "password"} value={password}
+                      <input id="portal-password" className={`${field} py-2.5 pl-4 pr-11`} type={showPw ? "text" : "password"} value={password}
                         onChange={(e) => setPassword(e.target.value)} placeholder="Enter password" autoComplete="current-password" />
                       <button type="button" onClick={() => setShowPw((v) => !v)} aria-label={showPw ? "Hide password" : "Show password"}
                         className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-md p-1.5 text-[#565B47] hover:text-[#1B1D12]">
@@ -217,15 +221,15 @@ export function StudentPortalLogin() {
 
                   {error && <div role="alert" className="rounded-lg bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-700">{error}</div>}
 
-                  <button type="submit" disabled={busy} className="btn btn-primary h-12 w-full rounded-full shadow-none">
+                  <button type="submit" disabled={busy} className="btn btn-primary h-11 w-full rounded-full shadow-none">
                     {busy ? <><Loader2 className="h-4 w-4 animate-spin" /> {t("auth.signingIn")}</> : <>{t("auth.signIn")} <ArrowRight className="h-4 w-4" /></>}
                   </button>
                 </form>
 
                 {msSso && (
                   <>
-                    <div className="my-5 flex items-center gap-3 text-xs text-[#565B47]"><span className="h-px flex-1 bg-[#DAD8CE]" /> or <span className="h-px flex-1 bg-[#DAD8CE]" /></div>
-                    <a href="/api/auth/sso/microsoft/start" className="btn h-12 w-full rounded-full bg-[#ECEAE3] text-[#1B1D12] shadow-none hover:bg-[#E3E1D8]">
+                    <div className="my-3.5 flex items-center gap-3 text-xs text-[#565B47]"><span className="h-px flex-1 bg-[#DAD8CE]" /> or <span className="h-px flex-1 bg-[#DAD8CE]" /></div>
+                    <a href="/api/auth/sso/microsoft/start" className="btn h-11 w-full rounded-full bg-[#ECEAE3] text-[#1B1D12] shadow-none hover:bg-[#E3E1D8]">
                       <MicrosoftMark /> Continue with Microsoft
                     </a>
                   </>
@@ -236,7 +240,8 @@ export function StudentPortalLogin() {
 
           {/* Footer */}
           <p className="text-xs text-[#565B47]">Secure online examinations · Secured by <span className="font-semibold text-[#1B1D12]">JevisLab</span></p>
-        </div>      </div>
+        </div>
+      </div>
     </div>
   );
 }

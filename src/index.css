@@ -109,6 +109,25 @@
     --glass-input-border: rgba(38, 42, 22, 0.14);
     --glass-scrim: transparent;
   }
+  /* The student portal: the light palette above, with its neutrals swapped for the portal palette — warm cream page,
+     white cards, deep forest-green ink. The six palette colours are available as variables for anything that wants
+     them. Goes on the same element as .force-light and must stay below it. */
+  .force-light.student-ui {
+    --forest: #19532B;
+    --cream: #F3E8CC;
+    --sunshine: #FFCA26;
+    --carrot: #F86015;
+    --tomato: #D42518;
+    --kiwi: #9ABC04;
+    --bg: #F3F6FC;          /* the page background: the original soft cool white, kept on purpose */
+    --card: #FFFFFF;
+    --card-2: #F5EDD9;
+    --border: rgba(25, 83, 43, 0.12);
+    --border-strong: rgba(25, 83, 43, 0.22);
+    --fg: #12261A;
+    --muted: #5B6656;
+    --lime-text: #19532B;   /* accent text and links: forest green, which reads well on white and cream */
+  }
   html, body, #root { height: 100%; }
   body {
     margin: 0;
@@ -365,4 +384,29 @@ body.exam-lockdown input,
 body.exam-lockdown textarea {
   -webkit-user-select: text;
   user-select: text;
+}
+
+/* Sidebar icon effects. An icon plays a short effect when the row (or button) that holds it, marked
+   `group`, is hovered or focused. Switched off for people who prefer reduced motion. */
+@keyframes ai-pop { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.28); } }
+@keyframes ai-wiggle { 0%, 100% { transform: rotate(0); } 25% { transform: rotate(-14deg); } 75% { transform: rotate(14deg); } }
+@keyframes ai-ring { 0%, 100% { transform: rotate(0); } 20% { transform: rotate(18deg); } 40% { transform: rotate(-16deg); } 60% { transform: rotate(10deg); } 80% { transform: rotate(-6deg); } }
+@keyframes ai-spin { from { transform: rotate(0); } to { transform: rotate(180deg); } }
+@keyframes ai-nudge { 0%, 100% { transform: translateX(0); } 50% { transform: translateX(3px); } }
+.ai { display: inline-flex; }
+.ai-ring { transform-origin: 50% 12%; }
+.group:is(:hover, :focus-visible) .ai-pop { animation: ai-pop .4s ease; }
+.group:is(:hover, :focus-visible) .ai-wiggle { animation: ai-wiggle .45s ease; }
+.group:is(:hover, :focus-visible) .ai-ring, .ai-ring-now { animation: ai-ring .6s ease; }
+.group:is(:hover, :focus-visible) .ai-spin { animation: ai-spin .45s ease; }
+.group:is(:hover, :focus-visible) .ai-nudge { animation: ai-nudge .4s ease; }
+@media (prefers-reduced-motion: reduce) { .ai-pop, .ai-wiggle, .ai-ring, .ai-spin, .ai-nudge, .ai-ring-now { animation: none !important; } }
+.scrollbar-none { scrollbar-width: none; }
+.scrollbar-none::-webkit-scrollbar { display: none; }
+
+/* Student portal buttons: forest green with cream text (instead of the bright brand lime), with a clear pressed state. */
+@layer components {
+  .student-ui .btn-primary { background: #19532B; color: #F8F2E3; }
+  .student-ui .btn-primary:hover { background: #143F21; }
+  .student-ui .btn-primary:active { background: #0F3018; }
 }

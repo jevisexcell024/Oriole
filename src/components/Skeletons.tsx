@@ -45,11 +45,11 @@ function Body({ variant }: { variant: SkeletonVariant }) {
   switch (variant) {
     case "dashboard": // the student dashboard: glance cards, performance + activity, carousel, lists, right rail
       return (
-        <div className="grid grid-cols-1 gap-5 min-[1200px]:grid-cols-[1fr_320px]">
+        <div className="grid grid-cols-1 gap-5 min-[1200px]:grid-cols-[1fr_330px]">
           <div className="min-w-0 space-y-5">
-            <Stats n={3} />
-            <Skeleton className="h-[68px] w-full rounded-[22px]" />
-            <div className="grid grid-cols-1 gap-4 min-[1024px]:grid-cols-[1fr_1.6fr]">
+            <Skeleton className="h-[196px] w-full rounded-[28px] sm:h-[220px]" />
+            <Stats n={4} />
+            <div className="grid grid-cols-1 gap-4 min-[1024px]:grid-cols-[1fr_1.9fr]">
               <div className="card shadow-none flex flex-col items-center p-5"><Skeleton className="h-4 w-28 self-start" /><Skeleton className="mt-6 h-36 w-36 rounded-full" /></div>
               <Panel h="h-44" />
             </div>
@@ -66,7 +66,8 @@ function Body({ variant }: { variant: SkeletonVariant }) {
           </div>
           <div className="space-y-5">
             <div className="card shadow-none p-5"><Skeleton className="h-4 w-24" /><div className="mt-4 grid grid-cols-7 gap-2">{Array.from({ length: 35 }).map((_, i) => <Skeleton key={i} className="h-6 w-6 rounded-full" />)}</div></div>
-            <div className="card shadow-none space-y-3 p-5"><Skeleton className="h-4 w-32" />{Array.from({ length: 4 }).map((_, i) => <Skeleton key={i} className="h-14 w-full rounded-lg" />)}</div>
+            <div className="card shadow-none space-y-3 p-5"><Skeleton className="h-4 w-24" />{Array.from({ length: 3 }).map((_, i) => <Skeleton key={i} className="h-12 w-full rounded-lg" />)}</div>
+            <div className="card shadow-none space-y-3 p-5"><Skeleton className="h-4 w-32" />{Array.from({ length: 3 }).map((_, i) => <Skeleton key={i} className="h-10 w-full rounded-lg" />)}</div>
           </div>
         </div>
       );
