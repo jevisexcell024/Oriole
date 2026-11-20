@@ -36,3 +36,5 @@ backups/
 data/
 
 .claude
+# Restore SQL built from a backup (holds student data)
+restore-sql/
