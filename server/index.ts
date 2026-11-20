@@ -15,6 +15,7 @@ import { sendMail, mailerStatus, verifySmtp, buildHtml, ctaButton, esc } from ".
 import { microsoftConfig, beginMicrosoftSignIn, readSignInTxn, clearSignInTxn, exchangeMicrosoftCode, verifyMicrosoftIdToken, emailInDomains, pickSsoSchool } from "./sso.ts";
 import { renderEmailTemplate, EMAIL_TEMPLATE_DEFS } from "./emailTemplates.ts";
 import { buildExamsOverview } from "./examsOverview.ts";
+import { placeStudentsInClasses, addStudentToClass } from "./autoClass.ts";
 import { sendSms, smsEnabled, smsStatus, recentSms } from "./sms.ts";
 import {
   clearSession, currentUser, issueSession, requireAuth, requireRole, requireRoles, toSafeUser,
@@ -506,6 +507,7 @@ app.get("/api/auth/sso/microsoft/callback", async (req, res) => {
       // Store studentId in a way the app expects (check if there's a studentRef or similar field)
       // For now we'll use a custom approach - the studentId can be stored and shown in profile
       await db.insert("users", user); // insert, not upsert: the new student must also join the in-memory mirror, or their session is refused
+      await autoPlaceInClasses(targetTenantId, [user]); // their class from the roster: made if it doesn't exist yet, and they join it
       await recordAuthAudit(req, "auth.sso_provisioned", who.email);
       logger.info({ email: who.email, tenantId: targetTenantId, rosterMatch: !!rosterEntry }, "Auto-provisioned new user via Microsoft SSO");
     } else {
@@ -2418,6 +2420,32 @@ async function notifyRegisteredMany(regs: Registration[]) {
   }
 }
 
+/** Puts students into the class named on their profile (making the class if the school has none by that name) and saves what
+ *  changed. `classNames` makes classes that have no student yet. Never throws: a hiccup here must not fail a sign-in or an import. */
+async function autoPlaceInClasses(tenantId: string | null | undefined, students: { id: string; studentClass?: string }[], classNames: string[] = []) {
+  try {
+    const r = placeStudentsInClasses(db.data!, tenantId ?? undefined, students, now(), classNames);
+    for (const c of r.changedClasses) await db.upsert("classes", c);
+    for (const reg of r.registrations) await db.upsert("registrations", reg);
+    if (r.registrations.length) void notifyRegisteredMany(r.registrations);
+    return r;
+  } catch (e) {
+    logger.error({ err: e }, "auto-placing students into classes failed");
+    return null;
+  }
+}
+
+/** The class names in a student roster become classes right away (so they show up before anyone has signed in), and a student on
+ *  the roster who already has an account joins the class the roster gives them. */
+async function classesFromRoster(tenantId: string, entries: { email: string; studentClass?: string }[]) {
+  const withClass = entries.filter((e) => e.studentClass?.trim());
+  const existing = withClass.flatMap((e) => {
+    const u = db.data!.users.find((x) => x.tenantId === tenantId && x.role === "candidate" && x.email.toLowerCase() === e.email.toLowerCase());
+    return u ? [{ id: u.id, studentClass: e.studentClass }] : [];
+  });
+  return autoPlaceInClasses(tenantId, existing, withClass.map((e) => e.studentClass!));
+}
+
 /** Periodic sweep: send 24h / 1h "starting soon" reminders once each, per confirmed upcoming exam. */
 async function sendExamReminders() {
   const nowMs = Date.now();
@@ -3798,6 +3826,7 @@ app.post("/api/admin/candidates", requirePermission("students.manage"), async (r
   };
   db.data!.users.push(user);
   await db.write();
+  await autoPlaceInClasses(tenantId, [user]);
   await recordAudit(req, "candidate.created", `${user.name} <${user.email}>`);
   const setupUrl = `${env.appUrl}/setup-password?token=${passwordSetupToken(user.id)}`;
   const mail = setupLinkEmail(user.name, user.email, setupUrl);
@@ -3854,6 +3883,7 @@ app.post("/api/admin/candidates/bulk", requirePermission("students.manage"), asy
   // Targeted per-row writes instead of a full-mirror db.write() flush — a bulk
   // import of hundreds of students shouldn't re-serialize every other table.
   for (const user of createdUsers) await db.upsert("users", user);
+  await autoPlaceInClasses(tenantId, createdUsers);
   if (created.length) await recordAudit(req, "candidates.imported", `${created.length} student${created.length === 1 ? "" : "s"}`);
   // Respond as soon as the accounts exist — don't make the admin's browser wait
   // on N sequential SMTP sends (which previously could exceed the client's
@@ -5803,6 +5833,7 @@ app.patch("/api/admin/students/:id", requirePermission("students.manage"), async
     u.programId = b.programId && db.data!.programs.some((p) => p.id === b.programId && p.tenantId === u.tenantId) ? b.programId : null;
   }
   await db.upsert("users", u);
+  if (typeof b.studentClass === "string") await autoPlaceInClasses(u.tenantId, [u]); // a new class name: made if needed, and they join it
   await recordAudit(req, "student.updated", `${u.name} <${u.email}>`);
   res.json({ ok: true });
 });
@@ -7050,7 +7081,8 @@ app.post("/api/admin/sso-roster/upload", requirePermission("system.settings"), a
   s.ssoRoster = roster;
   await db.upsert("settings", s);
   await recordAudit(req, "sso.roster_uploaded", `${roster.length} students`);
-  res.json({ count: roster.length, errors: errors.slice(0, 10) });
+  const placed = await classesFromRoster(currentTenantId(req)!, roster);
+  res.json({ count: roster.length, errors: errors.slice(0, 10), classesCreated: placed?.createdClasses.length ?? 0 });
 });
 
 app.post("/api/admin/sso-roster/add", requirePermission("system.settings"), async (req, res) => {
@@ -7077,6 +7109,7 @@ app.post("/api/admin/sso-roster/add", requirePermission("system.settings"), asyn
   s.ssoRoster = roster;
   await db.upsert("settings", s);
   await recordAudit(req, "sso.roster_added", email);
+  await classesFromRoster(currentTenantId(req)!, [entry]);
   res.json({ count: roster.length });
 });
 
@@ -7987,6 +8020,17 @@ app.post("/api/admin/classes", requirePermission("students.manage"), async (req,
   res.json({ class: cls });
 });
 
+// Makes a class for every class name on a student's profile and puts those students in it — for students who were added before
+// this happened automatically. Only ever adds; nobody is taken out of a class.
+app.post("/api/admin/classes/auto-fill", requirePermission("students.manage"), async (req, res) => {
+  const tenantId = currentTenantId(req);
+  const students = db.data!.users.filter((u) => u.tenantId === tenantId && u.role === "candidate" && u.studentClass?.trim());
+  const r = await autoPlaceInClasses(tenantId, students);
+  if (!r) return res.status(500).json({ error: "Could not sort the students into classes." });
+  if (r.createdClasses.length || r.placed) await recordAudit(req, "classes.auto_filled", `+${r.createdClasses.length} classes, ${r.placed} students placed`);
+  res.json({ classesCreated: r.createdClasses.length, studentsPlaced: r.placed, studentsWithClass: students.length });
+});
+
 // Classes that have this exam assigned (for the Exam Builder audience panel).
 app.get("/api/admin/exams/:id/classes", requirePermission("exams.edit"), (req, res) => {
   const examId = req.params.id;
@@ -8606,22 +8650,11 @@ app.post("/api/admin/classes/:id/members", requirePermission("students.manage"),
   let enrolled = 0;
   const toNotify: Registration[] = [];
   for (const id of ids) {
-    if (db.data!.users.some((u) => u.id === id && u.tenantId === tenantId && u.role === "candidate") && !cls.memberIds.includes(id)) {
-      cls.memberIds.push(id);
-      // Auto-register for every exam this class already has assigned
-      for (const assignment of cls.assignments) {
-        const alreadyReg = db.data!.registrations.some((r) => r.examId === assignment.examId && r.candidateId === id);
-        if (!alreadyReg) {
-          const reg: Registration = {
-            id: nanoid(10), tenantId: tenantId ?? undefined, examId: assignment.examId, candidateId: id,
-            status: "registered", approval: "confirmed",
-            scheduledStart: assignment.scheduledStart, systemCheckPassed: false, createdAt: now(),
-          };
-          db.data!.registrations.push(reg);
-          toNotify.push(reg);
-          enrolled++;
-        }
-      }
+    if (db.data!.users.some((u) => u.id === id && u.tenantId === tenantId && u.role === "candidate")) {
+      // Joins the class and is auto-registered for every exam this class already has assigned
+      const regs = addStudentToClass(cls, id, db.data!.registrations, tenantId ?? undefined, now());
+      toNotify.push(...regs);
+      enrolled += regs.length;
     }
   }
   await db.upsert("classes", cls);

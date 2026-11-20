@@ -39,13 +39,32 @@ export function AdminClasses() {
   useEffect(() => { load(); }, []);
   useEffect(() => { api.get<{ academicYears: CohortOption[] }>("/admin/institution").then((d) => setCohorts(d.academicYears)).catch(() => {}); }, []);
 
+  // Students added before classes were made automatically: makes a class for each class name on a student's profile and puts them in it.
+  const [sorting, setSorting] = useState(false);
+  const [sortNote, setSortNote] = useState("");
+  const sortStudents = async () => {
+    setSorting(true); setSortNote("");
+    try {
+      const r = await api.post<{ classesCreated: number; studentsPlaced: number; studentsWithClass: number }>("/admin/classes/auto-fill", {});
+      setSortNote(t("acls.sortedNote", { classes: r.classesCreated, students: r.studentsPlaced }));
+      load();
+    } catch (e) { setSortNote((e as Error).message); }
+    setSorting(false);
+  };
+
   const visibleRows = cohortFilter ? (rows ?? []).filter((c) => c.academicYearId === cohortFilter) : rows;
 
   return (
     <AdminShell wide>
       <div className="fade-in">
         <PageHeader title={t("acls.title")} subtitle={t("acls.subtitle")}
-          actions={<button onClick={() => setCreate(true)} className="btn btn-on-teal"><Plus className="h-4 w-4" /> {t("acls.createClass")}</button>} />
+          actions={<>
+            <button onClick={sortStudents} disabled={sorting} className="btn btn-outline disabled:opacity-50">
+              {sorting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Users2 className="h-4 w-4" />} {t("acls.sortStudents")}
+            </button>
+            <button onClick={() => setCreate(true)} className="btn btn-on-teal"><Plus className="h-4 w-4" /> {t("acls.createClass")}</button>
+          </>} />
+        {sortNote && <p className="-mt-3 mb-3 text-right text-xs text-[var(--muted)]" role="status">{sortNote}</p>}
 
         {cohorts.length > 0 && rows && rows.length > 0 && (
           <div className="mt-4 flex items-center gap-2">
