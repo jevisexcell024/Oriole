@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { releaseOrioleBrowser } from "@/lib/orioleBrowser";
 import { Link, useParams, useLocation } from "react-router-dom";
 import {
   ArrowLeft, XCircle, CheckCircle2, ShieldAlert, MessageSquare, Send, X, AlertTriangle, Clock, ChevronRight,
@@ -66,6 +67,8 @@ export function Result() {
   const [showConfirmation, setShowConfirmation] = useState(!!(location.state as { justSubmitted?: boolean } | null)?.justSubmitted);
 
   useEffect(() => { api.get<ResultResp>(`/attempts/${attemptId}/result`).then(setData).catch((e) => setError(e.message)); }, [attemptId]);
+  // The exam is over: in the Oriole Exam Browser this lets go of the lock-down so the student can close the window.
+  useEffect(() => { releaseOrioleBrowser(); }, []);
 
   if (error) return <Shell><p className="text-sm text-rose-400">{error}</p></Shell>;
   if (!data) return <Shell><ContentSkeleton variant="detail" /></Shell>;

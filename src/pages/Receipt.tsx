@@ -4,6 +4,7 @@ import { CheckCircle2, CloudUpload, WifiOff, AlertTriangle, Loader2 } from "luci
 import { deliverAttempt, liveDeps } from "@/lib/delivery";
 import { getAllAnswers, getRejectedAnswers, getUnsyncedCount, getDelivery } from "@/lib/offlineStorage";
 import { requestBackgroundDelivery } from "@/lib/backgroundDelivery";
+import { releaseOrioleBrowser } from "@/lib/orioleBrowser";
 
 interface Look { loaded: boolean; total: number; waiting: number; rejected: number; finishPending: boolean }
 
@@ -38,6 +39,9 @@ export function Receipt() {
   };
 
   useEffect(() => {
+    // The exam is over for this student: in the Oriole Exam Browser this lets go of the lock-down. Their saved answers stay safe in
+    // the app and are sent the next time it is opened, so they are free to close it even if the internet is still down.
+    releaseOrioleBrowser();
     void requestBackgroundDelivery(0);
     void refresh().then(send);
     const on = () => { setOnline(true); void send(); };

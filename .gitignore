@@ -38,3 +38,10 @@ data/
 .claude
 # Restore SQL built from a backup (holds student data)
 restore-sql/
+
+# Oriole Exam Browser (Windows app): its config holds the secret key; the rest is build output
+oriole-browser/config.json
+oriole-browser/node_modules/
+oriole-browser/dist/
+oriole-browser/release/
+oriole-browser/.test-key.txt

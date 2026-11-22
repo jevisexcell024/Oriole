@@ -1060,6 +1060,19 @@ function ProctoringPanel({ exam, patchExam }: { exam: Exam; patchExam: (p: Parti
         )}
       </div>
 
+      {/* Oriole Exam Browser (the Windows app) */}
+      <div className="mt-4 border-t border-[var(--border)] pt-4">
+        <button onClick={() => patchExam({ lockdown: { ...exam.lockdown, requireOrioleBrowser: !exam.lockdown?.requireOrioleBrowser } })}
+          className={clsx("flex w-full items-center justify-between gap-3 rounded-xl border p-3 text-left transition", exam.lockdown?.requireOrioleBrowser ? "border-brand-500/40 bg-[color-mix(in oklch, var(--color-brand-500) 8%, transparent)]" : "border-[var(--border)] hover:bg-[var(--card-2)]")}>
+          <div>
+            <p className="text-sm font-medium">Require the Oriole Exam Browser</p>
+            <p className="text-xs text-[var(--muted)]">The exam can only be taken in the Oriole Exam Browser (the Windows app installed on your lab computers): it locks the computer to the exam and blocks screenshots, other windows and second screens. If Safe Exam Browser is also required, either one is accepted.</p>
+            <p className="mt-1 text-xs font-medium text-amber-500">Windows only. The app must be installed on every computer first.</p>
+          </div>
+          <span className={clsx("inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition", exam.lockdown?.requireOrioleBrowser ? "bg-brand-500" : "bg-[var(--border)]")}><span className={clsx("h-4 w-4 rounded-full bg-white transition", exam.lockdown?.requireOrioleBrowser && "translate-x-4")} /></span>
+        </button>
+      </div>
+
       {/* Geofencing */}
       <div className="mt-4 border-t border-[var(--border)] pt-4">
         <button onClick={() => patchExam({ lockdown: { ...exam.lockdown, requireGeofence: !exam.lockdown?.requireGeofence } })}

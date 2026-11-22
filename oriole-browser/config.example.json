@@ -1,0 +1,6 @@
+{
+  "startUrl": "https://oriole.jevislab.com",
+  "key": "PUT-A-LONG-RANDOM-SECRET-HERE-AT-LEAST-16-CHARACTERS",
+  "exitPasswordHash": "",
+  "extraAllowedHosts": ["login.microsoftonline.com"]
+}

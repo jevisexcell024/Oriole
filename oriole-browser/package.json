@@ -1,0 +1,67 @@
+{
+  "name": "oriole-exam-browser",
+  "productName": "Oriole Exam Browser",
+  "version": "1.0.0",
+  "description": "A locked-down Windows browser for Oriole exams: kiosk window, one screen only, no screenshots, no other windows.",
+  "private": true,
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "start": "npm run build && electron . --dev",
+    "start:locked": "npm run build && electron .",
+    "smoke": "npm run build && node scripts/smoke.mjs",
+    "pack": "npm run build && electron-builder --dir",
+    "dist": "npm run build && electron-builder"
+  },
+  "build": {
+    "appId": "com.oriole.examBrowser",
+    "productName": "Oriole Exam Browser",
+    "copyright": "Oriole",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**",
+      "assets/**",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "config.json",
+        "to": "config.json"
+      }
+    ],
+    "protocols": [
+      {
+        "name": "Oriole Exam Browser",
+        "schemes": [
+          "oriole"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": true,
+      "allowToChangeInstallationDirectory": true,
+      "deleteAppDataOnUninstall": false,
+      "shortcutName": "Oriole Exam Browser"
+    }
+  },
+  "devDependencies": {
+    "electron": "^45.4.1",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2"
+  }
+}

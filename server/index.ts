@@ -54,7 +54,7 @@ import {
   planCreateSchema, planUpdateSchema, licenseKeyCreateSchema, licenseKeyRedeemSchema, maintenanceWindowCreateSchema, brandingUpdateSchema,
   tenantRequestCreateSchema, tenantRequestApproveSchema, tenantRequestRejectSchema,
 } from "./schemas.ts";
-import { verifySeb } from "./seb.ts";
+import { verifyLockedBrowser } from "./lockedBrowser.ts";
 import { nextStreak, displayStreak } from "./streak.ts";
 import { studentCanSeeBook, studentsInScope, ratingSummary, audiencesFor } from "./library.ts";
 import { looksLikeMarkupOrScript } from "./uploads.ts";
@@ -2623,7 +2623,7 @@ app.post("/api/attempts", requireAuth, async (req, res) => {
 
   // Safe Exam Browser: if this exam is bound to SEB, reject any session that
   // isn't a verified SEB request (this is the hard, OS-level lockdown gate).
-  const seb = verifySeb(req, exam);
+  const seb = verifyLockedBrowser(req, exam);
   if (!seb.ok) return res.status(403).json({ error: seb.reason, sebRequired: true, launchUrl: exam.lockdown?.sebLaunchUrl ?? null });
 
   // One sitting per registration: once an attempt is submitted, the exam can't
@@ -2795,7 +2795,7 @@ app.get("/api/attempts/:id", requireAuth, async (req, res) => {
   const attempt = db.data!.attempts.find((a) => a.id === req.params.id && a.candidateId === user.id);
   if (!attempt) return res.status(404).json({ error: "Attempt not found." });
   const exam = db.data!.exams.find((e) => e.id === attempt.examId)!;
-  const seb = verifySeb(req, exam);
+  const seb = verifyLockedBrowser(req, exam);
   if (!seb.ok) return res.status(403).json({ error: seb.reason, sebRequired: true, launchUrl: exam.lockdown?.sebLaunchUrl ?? null });
   const questions = servedPublicQuestions(attempt);
   const answers = (await answerStore.forAttempt(attempt.id))
@@ -3008,7 +3008,7 @@ async function acceptAnswer(
   if (decision === "closed") return { status: 409, body: { error: "Attempt already submitted." } };
   const exam = db.data!.exams.find((e) => e.id === attempt.examId);
   if (!(opts.viaDelivery && closed)) {
-    const seb = verifySeb(opts.req, exam);
+    const seb = verifyLockedBrowser(opts.req, exam);
     if (!seb.ok) return { status: 403, body: { error: seb.reason, sebRequired: true } };
   }
   // Hard close: no answers accepted once the server-side deadline has passed
@@ -3098,7 +3098,7 @@ app.post("/api/deliver", async (req, res) => {
   // closed is left as it is).
   let finishError: string | undefined;
   if (req.body?.finish === true && attempt.status === "in_progress") {
-    const seb = verifySeb(req, db.data!.exams.find((e) => e.id === attempt.examId));
+    const seb = verifyLockedBrowser(req, db.data!.exams.find((e) => e.id === attempt.examId));
     if (seb.ok) await finalizeSubmission(attempt);
     else finishError = seb.reason;
   }
@@ -3677,7 +3677,7 @@ app.post("/api/attempts/:id/submit", requireAuth, async (req, res) => {
     return res.json({ attempt });
   }
   const examForSubmit = db.data!.exams.find((e) => e.id === attempt.examId);
-  const sebSub = verifySeb(req, examForSubmit);
+  const sebSub = verifyLockedBrowser(req, examForSubmit);
   if (!sebSub.ok) return res.status(403).json({ error: sebSub.reason, sebRequired: true });
   const { certificate, needsReview } = await finalizeSubmission(attempt);
   res.json({ attempt, certificate, pendingReview: needsReview });
@@ -4243,6 +4243,7 @@ app.patch("/api/admin/exams/:id", requirePermission("exams.edit"), async (req, r
     // Normalise Safe Exam Browser settings so verification has clean inputs.
     const ld = exam.lockdown;
     ld.requireSafeExamBrowser = !!ld.requireSafeExamBrowser;
+    ld.requireOrioleBrowser = !!ld.requireOrioleBrowser;
     const cleanKeys = (v: unknown) => Array.isArray(v) ? v.map((x) => String(x).trim()).filter(Boolean) : [];
     ld.sebConfigKeys = cleanKeys(ld.sebConfigKeys);
     ld.sebBrowserExamKeys = cleanKeys(ld.sebBrowserExamKeys);

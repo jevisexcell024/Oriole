@@ -10,6 +10,7 @@ import { useProctoring } from "@/lib/proctoring";
 import { useGeofence } from "@/lib/geofence";
 import { detectIncognito } from "@/lib/incognito";
 import { isRunningInSeb, sebLaunchHref } from "@/lib/seb";
+import { isRunningInOrioleBrowser, orioleBrowserHref } from "@/lib/orioleBrowser";
 import type { Attempt, Exam, PublicQuestion, Registration } from "@shared/types";
 import { ContentSkeleton } from "@/components/Skeletons";
 
@@ -157,7 +158,9 @@ export function Checkin() {
   const privateOk = !proctored || incognito === "ok";
   // Safe Exam Browser: when required, the exam can only start inside SEB.
   const sebRequired = !!ld?.requireSafeExamBrowser;
-  const sebOk = !sebRequired || isRunningInSeb();
+  // The Oriole Exam Browser (the Windows app) is the other locked-down browser an exam can require; with both required, either passes.
+  const orioleRequired = !!ld?.requireOrioleBrowser;
+  const sebOk = (!sebRequired && !orioleRequired) || (sebRequired && isRunningInSeb()) || (orioleRequired && isRunningInOrioleBrowser());
   const sebHref = sebLaunchHref(ld?.sebLaunchUrl);
   const checks = proctored ? [camState, micState, netState, faceState, incognito] : [netState];
   if (requireGeofence) checks.push(geoState);
@@ -245,6 +248,19 @@ export function Checkin() {
 
   const startButton = (
     <>
+      {orioleRequired && !sebOk && (
+        <div className="rounded-xl border border-rose-500/30 bg-rose-500/15 p-4">
+          <p className="flex items-center gap-1.5 text-sm font-semibold text-rose-400">
+            <ShieldAlert className="h-4 w-4" /> Oriole Exam Browser required
+          </p>
+          <p className="mt-1 text-xs text-rose-400/90">
+            This exam can only be taken in the Oriole Exam Browser, which locks your computer to the exam
+            (no screenshots, screen recording, other windows or second screens).{sebRequired ? " Safe Exam Browser also works." : ""}
+          </p>
+          <a href={orioleBrowserHref()} className="btn btn-primary mt-3 h-9 text-xs">Open in the Oriole Exam Browser</a>
+          <p className="mt-2 text-xs text-rose-400/90">Nothing happens? The Oriole Exam Browser isn't installed on this computer — ask your IT team.</p>
+        </div>
+      )}
       {sebRequired && !sebOk && (
         <div className="rounded-xl border border-rose-500/30 bg-rose-500/15 p-4">
           <p className="flex items-center gap-1.5 text-sm font-semibold text-rose-400">
@@ -376,6 +392,7 @@ export function Checkin() {
                 {ld?.tabSwitchDetection && <li>• Switching tabs, apps or desktops is detected and logged</li>}
                 <li>• Private/incognito windows are not permitted</li>
                 {ld?.requireSafeExamBrowser && <li className="font-medium text-[var(--lime-text)]">• Safe Exam Browser is required — full OS-level lockdown (no screenshots or recording)</li>}
+                {ld?.requireOrioleBrowser && <li className="font-medium text-[var(--lime-text)]">• The Oriole Exam Browser is required — it locks your computer to the exam (no screenshots, recording, other windows or second screens)</li>}
                 {(ld?.violationLimit ?? 0) > 0
                   ? <li>• Exam auto-submits after {ld?.violationLimit} violations</li>
                   : <li className="font-medium text-rose-400">• Zero tolerance — any violation submits your exam immediately</li>}

@@ -563,6 +563,9 @@ export interface LockdownConfig {
   // Config Key or Browser Exam Key hash. This is what actually prevents
   // screenshots/screen-recording/app-switching, which a web page alone cannot.
   requireSafeExamBrowser?: boolean;
+  /** The exam can only be taken in the Oriole Exam Browser (the Windows app in /oriole-browser). The server rejects any request
+   *  that doesn't carry the app's proof (see server/lockedBrowser.ts). With Safe Exam Browser also required, either one passes. */
+  requireOrioleBrowser?: boolean;
   /** Config Key(s) from the SEB Config Tool (SHA256 hex). Any one matching passes. */
   sebConfigKeys?: string[];
   /** Optional Browser Exam Key(s) (SHA256 hex) — pins to a specific SEB build. */
@@ -609,6 +612,7 @@ export const DEFAULT_LOCKDOWN: LockdownConfig = {
   geofenceGraceSeconds: 120,
   geofenceExitPolicy: "warn",
   requireSafeExamBrowser: false,
+  requireOrioleBrowser: false,
   sebConfigKeys: [],
   sebBrowserExamKeys: [],
   sebLaunchUrl: "",

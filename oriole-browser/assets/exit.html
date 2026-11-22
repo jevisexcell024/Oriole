@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Exit</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
+<style>
+  html, body { height: 100%; margin: 0; }
+  body { display: flex; align-items: center; justify-content: center; background: #1e293b; color: #fff; font-family: "Segoe UI", system-ui, sans-serif; }
+  main { width: 340px; }
+  h1 { font-size: 18px; margin: 0 0 6px; }
+  p { font-size: 13px; color: #94a3b8; margin: 0 0 12px; }
+  input { width: 100%; box-sizing: border-box; padding: 9px 10px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #fff; font-size: 15px; }
+  .row { display: flex; gap: 8px; margin-top: 12px; }
+  button { flex: 1; padding: 9px; border-radius: 8px; border: 0; font-size: 14px; cursor: pointer; }
+  #ok { background: #2563eb; color: #fff; }
+  #cancel { background: #334155; color: #fff; }
+  #err { color: #fca5a5; font-size: 13px; min-height: 18px; margin-top: 8px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Staff only</h1>
+  <p>Enter the exit password to close the Oriole Exam Browser. The student's exam will end.</p>
+  <input id="pw" type="password" autofocus autocomplete="off" />
+  <div id="err"></div>
+  <div class="row"><button id="cancel">Cancel</button><button id="ok">Exit</button></div>
+</main>
+<script>
+  var pw = document.getElementById("pw"), err = document.getElementById("err");
+  async function go() {
+    var ok = await window.orioleExit.tryExit(pw.value);
+    if (!ok) { err.textContent = "That password is not right."; pw.value = ""; pw.focus(); }
+  }
+  document.getElementById("ok").onclick = go;
+  document.getElementById("cancel").onclick = function () { window.orioleExit.cancel(); };
+  pw.addEventListener("keydown", function (e) { if (e.key === "Enter") go(); if (e.key === "Escape") window.orioleExit.cancel(); });
+</script>
+</body>
+</html>
