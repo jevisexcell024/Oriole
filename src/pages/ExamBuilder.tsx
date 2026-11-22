@@ -10,6 +10,7 @@ import {
   MapPin, Crosshair, Navigation, BatteryCharging, Headphones, Link as LinkIcon,
 } from "lucide-react";
 import { api } from "@/lib/api";
+import { csvCell } from "@shared/csvSafe";
 import { useT } from "@/lib/i18n";
 import { Skeleton } from "@/components/ui";
 import { MathText } from "@/lib/richtext";
@@ -242,7 +243,7 @@ export function ExamBuilder() {
 
   const csvRef = useRef<HTMLInputElement>(null);
   const exportCsv = () => {
-    const esc = (v: string) => (/[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
+    const esc = (v: string) => csvCell(v); // importing the file again undoes the protection (see csvUnformula)
     const header = "type,prompt,options,correctAnswer,points";
     const lines = questions.map((q) => [q.type, q.prompt, (q.options ?? []).join("|"), q.correctAnswer ?? "", String(q.points)].map((c) => esc(String(c))).join(","));
     const blob = new Blob([[header, ...lines].join("\n")], { type: "text/csv" });

@@ -1,5 +1,7 @@
 import helmet from "helmet";
 import rateLimit from "express-rate-limit";
+import jwt from "jsonwebtoken";
+import https from "node:https";
 import type { Request, Response, NextFunction } from "express";
 import dns from "node:dns/promises";
 import net from "node:net";
@@ -23,12 +25,18 @@ export function sameOriginGuard(req: Request, res: Response, next: NextFunction)
   res.status(403).json({ error: "Cross-site request blocked." });
 }
 
+/** The only places a page may load SCRIPTS from, besides this site itself: the Monaco code editor is fetched from this CDN. Any
+ *  other host is refused, so a script injected into a page can't pull in code from somewhere else. (public/.htaccess repeats
+ *  this list — keep the two in step.) */
+export const SCRIPT_CDN_HOSTS = ["https://cdn.jsdelivr.net"] as const;
+
 // Security headers (HSTS, no-sniff, frameguard, referrer policy, …) plus an
 // explicit Content-Security-Policy tuned for this SPA:
 //  - 'unsafe-eval' is required by the Monaco code editor (and WebAssembly);
-//  - 'unsafe-inline' covers React's inline style={{…}} attributes and the
-//    Tailwind/Google-Fonts stylesheet;
-//  - https: lets the Monaco CDN + Google Fonts load.
+//  - 'unsafe-inline' covers React's inline style={{…}} attributes, the small
+//    theme script in index.html and the Tailwind/Google-Fonts stylesheet;
+//  - scripts may only come from this site and the CDN listed above; styles, fonts and images
+//    may still come from any https host (Google Fonts, map tiles).
 // object-src/base-uri are locked down. Owning the CSP here means we override
 // any stricter default the host/proxy injects (which was blocking eval).
 export const securityHeaders = helmet({
@@ -45,7 +53,7 @@ export const securityHeaders = helmet({
     useDefaults: false,
     directives: {
       defaultSrc: ["'self'", "data:", "blob:", "https:"],
-      scriptSrc: ["'self'", "'unsafe-eval'", "'unsafe-inline'", "https:"],
+      scriptSrc: ["'self'", "'unsafe-eval'", "'unsafe-inline'", ...SCRIPT_CDN_HOSTS],
       styleSrc: ["'self'", "'unsafe-inline'", "https:"],
       imgSrc: ["'self'", "data:", "blob:", "https:"],
       fontSrc: ["'self'", "data:", "https:"],
@@ -92,6 +100,27 @@ export const authLimiter = rateLimit({
   },
 });
 
+/** Which budget a request counts against: its signed-in session, or its IP address.
+ *  The session cookie is only believed once its signature checks out. Counting by the raw cookie text meant a request carrying
+ *  any made-up cookie got a brand-new budget every time, so the limit could be dodged by changing that text. */
+export function apiRateKey(cookies: Record<string, string> | undefined, ip: string | undefined): string {
+  const tenant = cookies?.orcalis_session;
+  if (tenant) {
+    try {
+      const p = jwt.verify(tenant, env.jwtSecret) as { sub?: string; sid?: string };
+      if (p.sub) return `sess:${p.sid ?? p.sub}`;
+    } catch { /* not a real session: counted by IP below */ }
+  }
+  const superAdmin = cookies?.orcalis_superadmin_session;
+  if (superAdmin) {
+    try {
+      const p = jwt.verify(superAdmin, env.superAdminJwtSecret) as { sub?: string; sid?: string };
+      if (p.sub) return `sa:${p.sid ?? p.sub}`;
+    } catch { /* not a real session: counted by IP below */ }
+  }
+  return `ip:${ip ?? "unknown"}`;
+}
+
 // Generous global limiter for the rest of the API — stops runaway clients without
 // getting in the way of normal use (exam sessions poll frequently). Keyed by SESSION
 // when signed in, so each user gets their own budget; many students behind one campus
@@ -107,10 +136,25 @@ export const apiLimiter = rateLimit({
   validate: false,
   keyGenerator: (req) => {
     const r = req as { cookies?: Record<string, string>; ip?: string };
-    const sess = r.cookies?.orcalis_session ?? r.cookies?.orcalis_superadmin_session;
-    return sess ? `sess:${sess}` : `ip:${r.ip ?? "unknown"}`;
+    return apiRateKey(r.cookies, r.ip);
   },
 });
+
+/** A cap on FAILED sign-ins per IP address, on top of the per-account limit above. The per-account limit alone lets one computer try
+ *  one password against any number of different accounts (password spraying). Only failures count (a successful sign-in doesn't use
+ *  up the budget), and the default is high enough that a whole class sharing one campus IP, with a few typos each, is not affected. */
+export const ipFailureLimiter = (max: number) => rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skipSuccessfulRequests: true, // only responses with an error status count
+  message: { error: "Too many failed sign-in attempts from this network. Please wait a few minutes and try again." },
+  validate: false,
+  keyGenerator: (req) => `login-fail-ip:${(req as { ip?: string }).ip ?? "unknown"}`,
+});
+export const loginFailureLimiter = ipFailureLimiter(Number(process.env.AUTH_IP_FAILURE_LIMIT ?? 300));
+export const superAdminFailureLimiter = ipFailureLimiter(Number(process.env.SUPER_ADMIN_IP_FAILURE_LIMIT ?? 40));
 
 // Same shape/rationale as authLimiter above, but a fully separate bucket for
 // Super Admin login — a shared limiter would mean a credential-stuffing burst
@@ -180,7 +224,7 @@ export function isMaintenanceExempt(path: string): boolean {
 // vector (internal services, cloud metadata at 169.254.169.254, etc.). We require
 // https and reject any host that is — or DNS-resolves to — a private/loopback/
 // link-local/reserved address.
-function isPrivateIp(ip: string): boolean {
+export function isPrivateIp(ip: string): boolean {
   let addr = ip.toLowerCase();
   const mapped = addr.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/); // IPv4-mapped IPv6
   if (mapped) addr = mapped[1];
@@ -206,6 +250,45 @@ export function webhookUrlShapeOk(raw: string): boolean {
   if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) return false;
   if (net.isIP(host) && isPrivateIp(host)) return false;
   return true;
+}
+
+/** Name lookup used when actually connecting to a webhook: it refuses private/loopback/link-local addresses at the moment of
+ *  connecting, using the very answer it then connects to. (Checking earlier and connecting later left a gap in which a DNS name
+ *  could be switched to an internal address.) */
+export const safeLookup: net.LookupFunction = (hostname, options, callback) => {
+  dns.lookup(hostname, { all: true, family: options?.family }).then(
+    (addrs) => {
+      if (addrs.length === 0 || addrs.some((a) => isPrivateIp(a.address))) {
+        callback(Object.assign(new Error("Blocked: that address is not public."), { code: "EBLOCKED" }) as NodeJS.ErrnoException, "", 0);
+        return;
+      }
+      if (options?.all) callback(null, addrs);
+      else callback(null, addrs[0].address, addrs[0].family);
+    },
+    (err: NodeJS.ErrnoException) => callback(err, "", 0),
+  );
+};
+
+/** POST a webhook and return the HTTP status. https only; connects only to public addresses (see safeLookup); never follows a
+ *  redirect (a redirect could point at an internal address) — a 3xx is simply returned as the status. */
+export function postWebhook(rawUrl: string, headers: Record<string, string>, body: string, timeoutMs = 8000): Promise<number> {
+  return new Promise((resolve, reject) => {
+    let u: URL;
+    try { u = new URL(rawUrl); } catch (e) { reject(e); return; }
+    if (u.protocol !== "https:") { reject(new Error("Webhook URLs must use https.")); return; }
+    const req = https.request({
+      method: "POST",
+      hostname: u.hostname.replace(/^\[|\]$/g, ""),
+      port: u.port || 443,
+      path: u.pathname + u.search,
+      headers: { ...headers, "Content-Length": String(Buffer.byteLength(body)) },
+      lookup: safeLookup,
+      timeout: timeoutMs,
+    }, (res) => { res.resume(); resolve(res.statusCode ?? 0); });
+    req.on("timeout", () => req.destroy(new Error("Webhook timed out.")));
+    req.on("error", reject);
+    req.end(body);
+  });
 }
 
 /** Full check: shape + DNS resolution to public addresses (mitigates rebinding). */

@@ -1,6 +1,7 @@
 ﻿import { useMemo, useState, type ReactNode } from "react";
 import { Search, ChevronUp, ChevronDown, ChevronsUpDown, ChevronLeft, ChevronRight, Download, Filter } from "lucide-react";
 import { clsx } from "clsx";
+import { csvCell } from "@shared/csvSafe";
 
 export interface Column<T> {
   key: string;
@@ -42,7 +43,7 @@ interface Props<T> {
 
 function toCsv<T>(rows: T[], cols: Column<T>[]): string {
   const exp = cols.filter((c) => c.csv);
-  const esc = (v: string) => (/[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
+  const esc = (v: string) => csvCell(v); // quotes as needed and keeps typed-in text from running as a spreadsheet formula
   const header = exp.map((c) => esc(c.header)).join(",");
   const lines = rows.map((r) => exp.map((c) => esc(String(c.csv!(r)))).join(","));
   return [header, ...lines].join("\n");

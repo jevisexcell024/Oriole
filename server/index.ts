@@ -35,7 +35,8 @@ import { notifyAllTenantAdmins, notifyAllSuperAdmins, listNotificationsFor, mark
 import { generateSecret, verifyTotp, verifyTotpStep, otpauthUrl, generateBackupCodes } from "./totp.ts";
 import { tryEvalExpr } from "../shared/expr.ts";
 import { env, assertProductionEnv, BCRYPT_COST } from "./env.ts";
-import { securityHeaders, permissionsPolicy, sameOriginGuard, authLimiter, apiLimiter, twoFaLimiter, superAdminAuthLimiter, tenantRequestLimiter, assertSafeWebhookUrl, isMaintenanceExempt } from "./security.ts";
+import { securityHeaders, permissionsPolicy, sameOriginGuard, authLimiter, apiLimiter, twoFaLimiter, superAdminAuthLimiter, loginFailureLimiter, superAdminFailureLimiter, tenantRequestLimiter, assertSafeWebhookUrl, postWebhook, isMaintenanceExempt } from "./security.ts";
+import { examForStudent } from "./examPublic.ts";
 import { logger, httpLogger } from "./logger.ts";
 import { encryptString, decryptString, encryptionEnabled } from "./crypto.ts";
 import { scheduleRetention, stopRetention } from "./retention.ts";
@@ -272,12 +273,14 @@ app.use("/api/admin/books", express.json({ limit: "25mb" }));
 app.use(express.json({ limit: "2mb" })); // webcam snapshots / verification photos
 app.use(cookieParser());
 app.use("/api", sameOriginGuard); // CSRF: refuse cross-site state-changing requests (see security.ts)
+app.use("/api/auth/login", loginFailureLimiter); // failed sign-ins per IP: stops one computer trying one password across many accounts
 app.use("/api/auth/login", authLimiter); // brute-force protection on credentials
 app.use("/api/auth/signup", authLimiter);
 app.use("/api/auth/setup-password", authLimiter); // same class of endpoint — public, unauthenticated, worth capping
 app.use("/api/auth/forgot-password", authLimiter); // public + triggers outbound mail — must not be a spam cannon
 app.use("/api/auth/reset-password", authLimiter);
 app.use("/api/auth/2fa/verify", twoFaLimiter); // brute-force protection on 2FA codes / backup codes
+app.use("/api/super-admin/auth/login", superAdminFailureLimiter);
 app.use("/api/super-admin/auth/login", superAdminAuthLimiter); // own bucket — see security.ts
 app.use("/api", apiLimiter); // global API rate limit
 // Never let a proxy/browser cache API responses — a cached /auth/me (user:null)
@@ -1975,7 +1978,7 @@ app.get("/api/exams", requireAuth, async (req, res) => {
       myRegs.set(exam.id, registration);
       created.push(registration);
     }
-    items.push({ registration, exam, attempt: latestAttempt.get(registration.id) ?? null, questionCount: questionCounts.get(exam.id) ?? 0 });
+    items.push({ registration, exam: examForStudent(exam), attempt: latestAttempt.get(registration.id) ?? null, questionCount: questionCounts.get(exam.id) ?? 0 });
   }
 
   // Persist ONLY the registrations just created. This used to call db.write(), which
@@ -1998,7 +2001,7 @@ app.get("/api/exams/:registrationId", requireAuth, (req, res) => {
   const totalPoints = db.data!.questions
     .filter((q) => q.examId === exam.id)
     .reduce((s, q) => s + q.points, 0);
-  res.json({ registration, exam, questionCount, totalPoints });
+  res.json({ registration, exam: examForStudent(exam), questionCount, totalPoints });
 });
 
 // ---------------------------------------------------------------- CHECK-IN
@@ -2751,7 +2754,7 @@ app.post("/api/attempts", requireAuth, async (req, res) => {
   const existingAnswers = (await answerStore.forAttempt(attempt!.id))
     .map((a) => ({ questionId: a.questionId, value: a.value }));
 
-  res.json({ attempt, exam, questions, answers: existingAnswers, deadlineAt: new Date(attemptDeadlineMs(attempt!)).toISOString(), serverNow: now(), codeRunner: codeRunnerEnabled() });
+  res.json({ attempt, exam: examForStudent(exam), questions, answers: existingAnswers, deadlineAt: new Date(attemptDeadlineMs(attempt!)).toISOString(), serverNow: now(), codeRunner: codeRunnerEnabled() });
 });
 
 // Code execution is OFF by default — the Run/Test buttons stay hidden until an
@@ -2786,7 +2789,7 @@ app.get("/api/attempts/:id", requireAuth, async (req, res) => {
   const questions = servedPublicQuestions(attempt);
   const answers = (await answerStore.forAttempt(attempt.id))
     .map((a) => ({ questionId: a.questionId, value: a.value }));
-  res.json({ attempt, exam, questions, answers, deadlineAt: new Date(attemptDeadlineMs(attempt)).toISOString(), serverNow: now(), codeRunner: codeRunnerEnabled() });
+  res.json({ attempt, exam: examForStudent(exam), questions, answers, deadlineAt: new Date(attemptDeadlineMs(attempt)).toISOString(), serverNow: now(), codeRunner: codeRunnerEnabled() });
 });
 
 // Lightweight control channel the candidate's exam polls for live proctor actions.
@@ -3830,7 +3833,7 @@ app.post("/api/admin/candidates", requirePermission("students.manage"), async (r
   if (limitError) return res.status(403).json({ error: limitError });
   // Never emailed or shown anywhere — the student sets their real password via
   // the setup link below. This hash only exists so passwordHash has a value.
-  const placeholderPassword = "dti-" + nanoid(6);
+  const placeholderPassword = "dti-" + nanoid(14);
   const user = {
     id: nanoid(10),
     tenantId: tenantId ?? undefined,
@@ -3888,7 +3891,7 @@ app.post("/api/admin/candidates/bulk", requirePermission("students.manage"), asy
     if (!name || !email || !email.includes("@")) { skipped.push({ email: email || "(blank)", reason: "Invalid name or email" }); continue; }
     if (db.data!.users.some((u) => u.email.toLowerCase() === email.toLowerCase())) { skipped.push({ email, reason: "Already exists" }); continue; }
     if (created.some((c) => c.email.toLowerCase() === email.toLowerCase())) { skipped.push({ email, reason: "Duplicate in file" }); continue; }
-    const tempPassword = "dti-" + nanoid(6);
+    const tempPassword = "dti-" + nanoid(14);
     const ageNum = Number(row?.age);
     const user: User = {
       id: nanoid(10), tenantId: tenantId ?? undefined, email, passwordHash: await bcrypt.hash(tempPassword, BCRYPT_COST), name, role: "candidate",
@@ -4110,7 +4113,8 @@ app.patch("/api/admin/exams/:id", requirePermission("exams.edit"), async (req, r
   }
   if (Array.isArray(b.resources)) {
     exam.resources = b.resources
-      .filter((r: { url?: unknown }) => r && typeof r.url === "string" && r.url.trim())
+      // Only web links (http/https): a link with another scheme (javascript:, data:, file: …) is dropped.
+      .filter((r: { url?: unknown }) => r && typeof r.url === "string" && /^https?:\/\//i.test(r.url.trim()))
       .slice(0, 20)
       .map((r: { label?: unknown; url: string }) => ({ label: String(r.label ?? r.url).slice(0, 120).trim(), url: String(r.url).slice(0, 500).trim() }));
   }
@@ -6794,13 +6798,14 @@ function dispatchWebhook(tenantId: string | null, event: WebhookEvent, data: Rec
   void Promise.all(hooks.map(async (w) => {
     if (!(await assertSafeWebhookUrl(w.url))) { w.lastStatus = 0; w.lastAt = now(); return; }
     try {
-      const res = await fetch(w.url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-orcalis-event": event, "x-orcalis-signature": sign(decryptString(w.secret) ?? w.secret, body) },
+      // postWebhook connects only to public addresses (checked at the moment of connecting) and never follows a redirect, so a
+      // webhook can't be bounced onto an internal address.
+      w.lastStatus = await postWebhook(
+        w.url,
+        { "Content-Type": "application/json", "x-orcalis-event": event, "x-orcalis-signature": sign(decryptString(w.secret) ?? w.secret, body) },
         body,
-        signal: AbortSignal.timeout(8000),
-      });
-      w.lastStatus = res.status;
+        8000,
+      );
     } catch { w.lastStatus = 0; }
     w.lastAt = now();
   })).then(() => db.upsert("settings", s)).catch(() => { /* best-effort */ });
@@ -8746,7 +8751,7 @@ app.post("/api/admin/classes/:id/import", requirePermission("students.manage"), 
     // student changes the count the next row is checked against.
     const limitError = checkUsageLimit(tenantId, "students");
     if (limitError) { skipped.push({ email, reason: "Plan limit reached — " + limitError }); continue; }
-    const tempPassword = "dti-" + nanoid(6);
+    const tempPassword = "dti-" + nanoid(14);
     const ageNum = Number(row?.age);
     const user: User = {
       id: nanoid(10), tenantId: tenantId ?? undefined, email, passwordHash: await bcrypt.hash(tempPassword, BCRYPT_COST), name, role: "candidate",

@@ -9,6 +9,7 @@ import { AdminShell } from "@/components/AdminShell";
 import { PageHeader } from "@/components/PageHeader";
 import { TableSkeleton, EmptyState, Modal, ErrorBanner } from "@/components/ui";
 import { api } from "@/lib/api";
+import { csvCell } from "@shared/csvSafe";
 import { IMPORT_ACCEPT, parseStudentFile, type ImportRow } from "@/lib/importTable";
 import { useT } from "@/lib/i18n";
 import { initials } from "@/lib/format";
@@ -71,7 +72,7 @@ export function AdminCandidates() {
 
   function downloadCsv(list: Student[], name: string) {
     const header = ["ID", "Name", "Email", "Gender", "Age", "Class", "Department", "Programme", "AvgGrade", "MissingDays"];
-    const esc = (v: unknown) => { const s = String(v ?? ""); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+    const esc = csvCell; // also keeps typed-in text such as a name from running as a spreadsheet formula
     const lines = list.map((r) => [r.id, r.name, r.email, r.gender ?? "", r.age ?? "", r.studentClass ?? "", r.departmentName ?? "", r.programName ?? "", r.avgScore ?? "", r.missingDays].map(esc).join(","));
     const blob = new Blob([[header.join(","), ...lines].join("\n")], { type: "text/csv" });
     const url = URL.createObjectURL(blob); const a = document.createElement("a");

@@ -8,6 +8,7 @@ import {
 import { AdminShell } from "@/components/AdminShell";
 import { ErrorBanner } from "@/components/ui";
 import { api } from "@/lib/api";
+import { csvCell } from "@shared/csvSafe";
 import { PageHeader } from "@/components/PageHeader";
 import { useT } from "@/lib/i18n";
 import { timeAgo } from "@/lib/format";
@@ -68,7 +69,7 @@ const fmt = (iso: string | null) =>
   iso ? new Date(iso).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "—";
 
 // ── CSV helpers ───────────────────────────────────────────────────────────────
-const esc = (v: string) => (/[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
+const esc = (v: string) => csvCell(v); // quotes as needed and keeps typed-in text from running as a spreadsheet formula
 
 function downloadCsv(name: string, text: string) {
   const blob = new Blob([text], { type: "text/csv" });

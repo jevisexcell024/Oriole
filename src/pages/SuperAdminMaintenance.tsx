@@ -8,6 +8,7 @@ import { PageHeader } from "@/components/PageHeader";
 import { ErrorBanner, Modal } from "@/components/ui";
 import { MonthCalendar, type CalEvent } from "@/components/MonthCalendar";
 import { api } from "@/lib/api";
+import { csvCell } from "@shared/csvSafe";
 import { useT } from "@/lib/i18n";
 import { clsx } from "clsx";
 import type { MaintenanceWindow } from "@shared/types";
@@ -155,7 +156,7 @@ export function SuperAdminMaintenance() {
     for (const w of filtered) {
       rows.push([STATUS_STYLE[w.status].label, w.message, w.startAt, w.endAt, fmtDuration(new Date(w.endAt).getTime() - new Date(w.startAt).getTime()), w.createdBy]);
     }
-    const csv = rows.map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(",")).join("\n");
+    const csv = rows.map((r) => r.map((c) => csvCell(c)).join(",")).join("\n");
     const blob = new Blob([csv], { type: "text/csv" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);

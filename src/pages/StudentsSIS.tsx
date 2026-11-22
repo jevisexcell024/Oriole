@@ -10,6 +10,7 @@ import { AdminShell } from "@/components/AdminShell";
 import { PageHeader } from "@/components/PageHeader";
 import { ErrorBanner } from "@/components/ui";
 import { api } from "@/lib/api";
+import { csvCell } from "@shared/csvSafe";
 import { initials, timeAgo } from "@/lib/format";
 import type { StudentTrend as StudentTrendData, SubjectTrend as SubjectTrendItem } from "@shared/types";
 import { TrendingUp } from "lucide-react";
@@ -66,7 +67,7 @@ function scoreHex(n: number | null) {
   return n >= 80 ? "#34d399" : n >= 60 ? "#fbbf24" : "#fb7185";
 }
 
-const esc = (v: string) => (/[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
+const esc = (v: string) => csvCell(v); // quotes as needed and keeps typed-in text from running as a spreadsheet formula
 
 function exportFolderCsv(cls: ClassFolder) {
   const header = ["Name", "Email", "Class", "Enrollments", "Completed", "Avg Score", "Integrity", "Certificates", "Last Activity"];

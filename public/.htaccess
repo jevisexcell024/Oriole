@@ -4,7 +4,7 @@
 # 'unsafe-inline' covers React inline styles and the Google-Fonts/Tailwind CSS.
 <IfModule mod_headers.c>
   Header always unset Content-Security-Policy
-  Header always set Content-Security-Policy "default-src 'self' data: blob: https:; script-src 'self' 'unsafe-eval' 'unsafe-inline' https:; style-src 'self' 'unsafe-inline' https:; img-src 'self' data: blob: https:; font-src 'self' data: https:; connect-src 'self' https: wss:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'"
+  Header always set Content-Security-Policy "default-src 'self' data: blob: https:; script-src 'self' 'unsafe-eval' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https:; img-src 'self' data: blob: https:; font-src 'self' data: https:; connect-src 'self' https: wss:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'"
 
   # Many shared cPanel/LiteSpeed hosts inject a locked-down default Permissions-Policy
   # that silently disables geolocation/camera/microphone (the browser never even shows

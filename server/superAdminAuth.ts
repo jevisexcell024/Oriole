@@ -4,6 +4,7 @@ import type { SafeSuperAdmin, SuperAdmin } from "../shared/types.ts";
 import { db } from "./db.ts";
 import { env } from "./env.ts";
 import { recordSession, isSessionRevoked, touchSession } from "./sessions.ts";
+import { isPurposeToken } from "./tokenKind.ts";
 
 // Mirrors server/auth.ts's shape exactly — same jsonwebtoken sign/verify
 // pattern, same cookie-option shape, same tokenVersion revocation model — but
@@ -73,6 +74,9 @@ export function currentSuperAdmin(req: Request): SuperAdmin | null {
   if (!token) return null;
   try {
     const payload = jwt.verify(token, JWT_SECRET) as { sub: string; tv?: number; sid?: string };
+    // The "enter your 2FA code" token is signed with this same secret and has no tv/sid, so it would otherwise pass as a session
+    // for an account whose tokenVersion is 0 — a way past the 2FA code. Only real session tokens count here.
+    if (isPurposeToken(payload)) return null;
     const superAdmin = db.data!.superAdmins.find((s) => s.id === payload.sub);
     if (!superAdmin) return null;
     // Session revocation: void once tokenVersion has moved past the value

@@ -7,6 +7,7 @@ import { env } from "./env.ts";
 import { decryptString } from "./crypto.ts";
 import { type PermissionKey, SYSTEM_ROLE_PERMISSIONS, parseSystemParentId } from "../shared/permissions.ts";
 import { recordSession, isSessionRevoked, touchSession } from "./sessions.ts";
+import { isPurposeToken } from "./tokenKind.ts";
 
 const JWT_SECRET = env.jwtSecret;
 const COOKIE = "orcalis_session";
@@ -144,6 +145,8 @@ export function currentUser(req: Request): User | null {
   if (!token) return null;
   try {
     const payload = jwt.verify(token, JWT_SECRET) as { sub: string; tv?: number; tenantId?: string; sid?: string };
+    // Tokens made for the 2FA step or a password setup/reset link share this secret; they are never a session (see tokenKind.ts).
+    if (isPurposeToken(payload)) return null;
     const user = db.data!.users.find((u) => u.id === payload.sub);
     if (!user) return null;
     // Session revocation: the token is void once the user's tokenVersion has moved

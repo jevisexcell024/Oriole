@@ -9,6 +9,7 @@ import { SuperAdminShell } from "@/components/SuperAdminShell";
 import { PageHeader } from "@/components/PageHeader";
 import { TableSkeleton, Modal, ErrorBanner } from "@/components/ui";
 import { api } from "@/lib/api";
+import { csvCell } from "@shared/csvSafe";
 import { useSuperAdminAuth } from "@/lib/superAdminAuth";
 import type { Plan } from "@shared/types";
 import { clsx } from "clsx";
@@ -201,7 +202,7 @@ export function SuperAdminLicenses() {
       r.tenantName, r.planName ?? "No plan", String(r.limits?.maxStudents ?? "Unlimited"), String(r.usage.students),
       STATUS_META[derivedStatus(r)].label, fmtDate(r.licenseExpiresAt), String(daysLeft(r.licenseExpiresAt) ?? ""),
     ]);
-    const csv = [header, ...lines].map((row) => row.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(",")).join("\n");
+    const csv = [header, ...lines].map((row) => row.map((c) => csvCell(c)).join(",")).join("\n");
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");

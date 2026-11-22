@@ -3,6 +3,7 @@
 // the main bundle until someone actually imports a spreadsheet or document.
 
 import { parseCsvRows } from "@shared/csv";
+import { csvUnformula } from "@shared/csvSafe";
 
 /** Accept string for the file inputs (CSV, Excel, Word). */
 export const IMPORT_ACCEPT =
@@ -18,7 +19,7 @@ export function parseCsv(text: string): Record<string, string>[] {
 
 /** Turn a 2D grid (first non-empty row = headers) into header-keyed objects. */
 function rowsToObjects(grid: unknown[][]): Record<string, string>[] {
-  const norm = grid.map((r) => (r ?? []).map((c) => (c == null ? "" : String(c)).trim()));
+  const norm = grid.map((r) => (r ?? []).map((c) => csvUnformula((c == null ? "" : String(c)).trim())));
   const nonEmpty = norm.filter((r) => r.some((c) => c !== ""));
   if (nonEmpty.length < 2) return [];
   const header = nonEmpty[0].map((h) => h.toLowerCase());
@@ -68,7 +69,7 @@ export interface ImportRow { name?: string; email?: string; studentClass?: strin
 /** Header-aware CSV → student rows. Falls back to name,email,class column order if no header. */
 export function parseStudentCsv(text: string): ImportRow[] {
   // Quoted cells can hold commas ("Mensah, Kofi"), so the file is read properly rather than split on every comma.
-  const lines = parseCsvRows(text).map((r) => r.map((s) => s.trim()));
+  const lines = parseCsvRows(text).map((r) => r.map((s) => csvUnformula(s.trim())));
   if (!lines.length) return [];
   const first = lines[0].map((h) => h.toLowerCase());
   const hasHeader = first.includes("email") || first.includes("name");
