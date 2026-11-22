@@ -11,6 +11,7 @@ import { capitalize, type NavSection } from "@/lib/nav";
 import { useT } from "@/lib/i18n";
 import { LanguageSwitcher } from "@/components/LanguageSwitcher";
 import { useExamLock } from "@/lib/examLock";
+import { PendingAnswersBanner } from "@/components/PendingAnswersBanner";
 
 // Student portal navigation, grouped into sections. (Certificates are reached
 // via an in-page link rather than the sidebar.)
@@ -87,7 +88,10 @@ export function Shell({ children }: { children: ReactNode }) {
             <NotificationsBell />
           </div>
         </header>
-        <main className="max-w-[1400px] px-4 py-5 [--app-header-h:0px] max-md:pb-28 sm:px-6 sm:py-6">{children}</main>
+        <main className="max-w-[1400px] px-4 py-5 [--app-header-h:0px] max-md:pb-28 sm:px-6 sm:py-6">
+          <PendingAnswersBanner />
+          {children}
+        </main>
       </div>
     </div>
   );

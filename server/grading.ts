@@ -1,4 +1,5 @@
 import type { Question, RubricCriterion, Attempt } from "../shared/types.ts";
+import { parseSavedAt } from "./lateRecovery.ts";
 
 /** Sum rubric scores, clamping each criterion to its max and the whole to `cap`. */
 export function rubricTotal(rubric: RubricCriterion[] | undefined, scores: Record<string, number> | undefined, cap: number): number {
@@ -194,10 +195,11 @@ export function gradeOne(q: Question, rawValue: string | undefined, opts: GradeO
   }
 }
 
-/** How long after an attempt is auto-submitted for running out of time a
- *  late, locally-queued answer can still be accepted (see useAnswerSync.ts
- *  on the client and POST /api/attempts/:id/answer on the server). */
-export const LATE_SYNC_GRACE_MS = 30 * 60_000;
+/** How long after an attempt is submitted a late, locally-queued answer can still be accepted (see useAnswerSync.ts on the
+ *  client, POST /api/attempts/:id/answer and POST /api/deliver on the server). School internet can be down for hours, and an
+ *  answer a student wrote before time ran out must still reach the admin, so this is days rather than minutes. Every answer
+ *  taken this way is marked "recovered late" so the teacher can see it. */
+export const LATE_SYNC_GRACE_MS = 72 * 60 * 60_000;
 
 /**
  * True if a late answer-save for an already-submitted attempt should be
@@ -231,6 +233,6 @@ export function lateSyncEligible(attempt: Attempt, deadlineMs: number, clientSav
   const submittedAtMs = new Date(attempt.submittedAt).getTime();
   if (nowMs - submittedAtMs > LATE_SYNC_GRACE_MS) return false;
   const cutoff = Math.min(deadlineMs, submittedAtMs);
-  const savedAt = Number(clientSavedAt);
-  return Number.isFinite(savedAt) && savedAt <= cutoff;
+  const savedAt = parseSavedAt(clientSavedAt); // a missing / null / "" / 0 time is not a time (Number(null) is 0 = "long ago")
+  return savedAt !== undefined && savedAt <= cutoff;
 }

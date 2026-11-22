@@ -31,6 +31,8 @@ interface ReviewItem {
   correct: boolean | null;
   awardedPoints: number;
   needsReview: boolean;
+  /** Reached the server only after the exam had closed (a connection drop held it back on the student's computer). */
+  recoveredLate?: boolean;
   gradedBy: "auto" | "manual" | null;
   feedback: string | null;
   rubric: RubricCriterion[] | null;
@@ -414,6 +416,11 @@ function AnswerCard({ t, index, item, saving, onGrade }: {
           <p className="text-sm font-medium">
             {index + 1}. {item.prompt}{" "}
             <span className="text-xs text-[var(--muted)]">{t("aar.ptsSuffix", { a: item.awardedPoints, p: item.points })}{item.gradedBy === "manual" ? t("aar.manualSuffix") : ""}</span>
+            {item.recoveredLate && (
+              <span className="ml-1.5 rounded-full bg-amber-500/15 px-2 py-0.5 align-middle text-[11px] font-semibold text-amber-400" title="Written on the student's computer before time ran out, and delivered after the exam closed because of a connection drop.">
+                Recovered after a connection drop
+              </span>
+            )}
           </p>
           <p className="mt-1.5 text-xs text-[var(--muted)]">
             {t("aar.answerLabel")} <span className={clsx("font-medium", item.correct ? "text-emerald-400" : item.needsReview ? "text-amber-400" : "text-rose-400")}>{item.yourAnswer || t("aar.blank")}</span>

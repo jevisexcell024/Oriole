@@ -58,6 +58,26 @@ export function verifyPasswordSetupToken(token: string): string | null {
   }
 }
 
+/**
+ * A token that can do exactly one thing: hand in the saved answers of ONE exam attempt (and finish that attempt). The exam page
+ * keeps it on the student's computer next to their saved answers, so the answers can still be delivered when the sign-in cookie
+ * is gone (the browser was closed, the student signed out, the Wi-Fi came back hours later). It is not a session — it can't read
+ * anything, and currentUser() refuses it (see tokenKind.ts). Lives for 5 days: longer than the late-recovery window that follows
+ * an exam (see LATE_SYNC_GRACE_MS).
+ */
+export function deliveryToken(attemptId: string, userId: string): string {
+  return jwt.sign({ sub: userId, att: attemptId, deliver: true }, JWT_SECRET, { expiresIn: "5d" });
+}
+export function verifyDeliveryToken(token: unknown): { userId: string; attemptId: string } | null {
+  if (typeof token !== "string" || token.length === 0 || token.length > 2000) return null;
+  try {
+    const p = jwt.verify(token, JWT_SECRET) as { sub?: string; att?: string; deliver?: boolean };
+    return p.deliver === true && typeof p.sub === "string" && typeof p.att === "string" ? { userId: p.sub, attemptId: p.att } : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Self-service password reset link (students). 1h window, and bound to a
  *  fingerprint of the CURRENT password hash — so the moment the password is
  *  changed (by this link or any other route) the link stops working, making it

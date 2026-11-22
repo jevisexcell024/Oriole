@@ -8,6 +8,7 @@ import { AuthProvider, useAuth } from "@/lib/auth";
 import { ThemeProvider } from "@/lib/theme";
 import { I18nProvider } from "@/lib/i18n";
 import { IdleLogout } from "@/components/IdleLogout";
+import { DeliveryRunner } from "@/components/DeliveryRunner";
 import { useMaintenanceMessage } from "@/lib/maintenance";
 import { MaintenancePage } from "@/pages/MaintenancePage";
 import { Login } from "@/pages/Login";
@@ -41,6 +42,7 @@ const LearningMaterials = page(() => import("@/pages/LearningMaterials"), "Learn
 const Timetable = page(() => import("@/pages/Timetable"), "Timetable");
 const Checkin = page(() => import("@/pages/Checkin"), "Checkin");
 const Session = page(() => import("@/pages/Session"), "Session");
+const Receipt = page(() => import("@/pages/Receipt"), "Receipt");
 const Result = page(() => import("@/pages/Result"), "Result");
 const Certificates = page(() => import("@/pages/Certificates"), "Certificates");
 const Verify = page(() => import("@/pages/Verify"), "Verify");
@@ -139,6 +141,7 @@ function App() {
   return (
     <AuthProvider>
       <IdleLogout />
+      <DeliveryRunner />
       <Suspense fallback={<RouteFallback />}>
       <Routes>
         <Route path="/login" element={<Login />} />
@@ -167,6 +170,8 @@ function App() {
         <Route path="/timetable" element={<Protected><Timetable /></Protected>} />
         <Route path="/exams/:registrationId/checkin" element={<Protected><Checkin /></Protected>} />
         <Route path="/attempts/:attemptId/session" element={<Protected><Session /></Protected>} />
+        {/* Open to anyone holding the answers on this computer: it needs no sign-in (see pages/Receipt.tsx). */}
+        <Route path="/attempts/:attemptId/receipt" element={<Receipt />} />
         <Route path="/attempts/:attemptId/result" element={<Protected><Result /></Protected>} />
         <Route path="/certificates" element={<Protected><Certificates /></Protected>} />
         <Route path="/admin/dashboard" element={<Protected cap="dashboard"><AdminDashboard /></Protected>} />

@@ -5,7 +5,10 @@ import {
   Lock, Maximize, EyeOff, Flag, Check, CloudOff, CloudUpload, X, CheckSquare, Square,
   ChevronUp, ChevronDown, Upload, Pause as PauseIcon, MessageSquare, WifiOff, MapPin, Coffee, Volume2, VolumeX,
 } from "lucide-react";
-import { api, sendBeaconJson } from "@/lib/api";
+import { api, sendBeaconJson, isNetworkFailure } from "@/lib/api";
+import { rememberExam, recallExam, prefetchExamMedia, noteExamTick, type ExamLoad } from "@/lib/examPackage";
+import { markFinished, getAllAnswers } from "@/lib/offlineStorage";
+import { requestPersistentStorage, requestBackgroundDelivery } from "@/lib/backgroundDelivery";
 import { useProctoring } from "@/lib/proctoring";
 import { useGeofenceMonitor } from "@/lib/geofence";
 import { useExamLockdown, type LockdownEvent } from "@/lib/lockdown";
@@ -38,15 +41,8 @@ function arrAnswer(value: string, len: number): string[] {
   return Array.from({ length: len }, (_, i) => a[i] ?? "");
 }
 
-interface LoadResp {
-  attempt: Attempt;
-  exam: Exam;
-  questions: PublicQuestion[];
-  answers: { questionId: string; value: string }[];
-  deadlineAt: string; // server-authoritative hard close (ISO)
-  serverNow: string;  // server clock at load (ISO) — anchors the countdown
-  codeRunner?: boolean; // whether the code Run/Test feature is enabled server-side
-}
+/** What the server sends when the exam opens (see examPackage.ts — the same shape is what gets saved on the computer). */
+type LoadResp = ExamLoad;
 
 /** Text-size steps offered on the exam page, and where the choice is remembered. */
 const TEXT_SCALES = [1, 1.15, 1.3, 1.5] as const;
@@ -153,6 +149,26 @@ export function Session() {
   // "N pending" only shows once answers have been waiting a while — a moment between answering and the upload doesn't count.
   const pendingLingers = useSustained(offlineSync.status === "pending", 8000);
 
+  // Remember the latest time this computer's clock showed while the exam was open, so setting the clock back can't hand out extra
+  // time when the saved exam is reopened offline (see examPackage.ts).
+  useEffect(() => {
+    if (!attemptId || !data) return;
+    noteExamTick(attemptId);
+    const id = window.setInterval(() => noteExamTick(attemptId), 10_000);
+    return () => window.clearInterval(id);
+  }, [attemptId, !!data]);
+
+  // When the connection is down, ask the browser to hand the saved answers in as soon as it is back — even if this page has been
+  // closed by then (see backgroundDelivery.ts). Done only when something is wrong, so a normal exam sends nothing extra.
+  useEffect(() => {
+    if (offlineSync.status === "offline" || offlineSync.status === "error") void requestBackgroundDelivery();
+  }, [offlineSync.status]);
+  useEffect(() => {
+    const onPageHide = () => { if (offlineSync.unsyncedCount > 0) void requestBackgroundDelivery(0); };
+    window.addEventListener("pagehide", onPageHide);
+    return () => window.removeEventListener("pagehide", onPageHide);
+  }, [offlineSync.unsyncedCount]);
+
   // Soft background music during a proctor-granted REST BREAK only (never a plain pause or a
   // geofence pause). The student can switch it off on the break screen; the choice is remembered.
   const [musicOn, setMusicOn] = useState<boolean>(() => { try { return localStorage.getItem("orcalis-break-music") !== "off"; } catch { return true; } });
@@ -233,19 +249,41 @@ export function Session() {
 
   // Load attempt.
   useEffect(() => {
+    if (!attemptId) return;
+    let cancelled = false;
+    const show = (d: LoadResp, local: Record<string, string> = {}) => {
+      if (d.attempt.status === "submitted") {
+        navigate(`/attempts/${d.attempt.id}/result`, { replace: true });
+        return;
+      }
+      setData(d);
+      // Server answers, then answers kept on this computer, then any locally-buffered writes from a previous
+      // session (crash/reload recovery) take precedence as the newer values.
+      const persisted = sync.loadPersisted();
+      setAnswers({ ...Object.fromEntries(d.answers.map((a) => [a.questionId, a.value])), ...local, ...persisted });
+    };
     api.get<LoadResp>(`/attempts/${attemptId}`)
       .then((d) => {
-        if (d.attempt.status === "submitted") {
-          navigate(`/attempts/${d.attempt.id}/result`, { replace: true });
-          return;
-        }
-        setData(d);
-        // Server answers, then any locally-buffered writes from a previous
-        // session (crash/reload recovery) take precedence as the newer values.
-        const persisted = sync.loadPersisted();
-        setAnswers({ ...Object.fromEntries(d.answers.map((a) => [a.questionId, a.value])), ...persisted });
+        // Keep the exam on this computer, so a refresh or a lost connection later can't stop the student, and ask the browser not
+        // to throw the saved data away. The pictures, audio and video follow quietly once the exam is on screen.
+        void rememberExam(attemptId, d);
+        void requestPersistentStorage();
+        show(d);
+        if (d.attempt.status === "in_progress") void prefetchExamMedia(d.questions, () => cancelled);
       })
-      .catch((e) => setError(e.message));
+      .catch(async (e) => {
+        // No internet right now: reopen the copy saved when the exam started (the countdown is moved on by the time since).
+        if (isNetworkFailure(e)) {
+          const saved = await recallExam(attemptId);
+          if (saved && !cancelled) {
+            const local = Object.fromEntries((await getAllAnswers(attemptId)).map((a) => [a.questionId, a.value]));
+            show(saved, local);
+            return;
+          }
+        }
+        setError(e instanceof Error ? e.message : "Could not open the exam.");
+      });
+    return () => { cancelled = true; };
     // sync's methods are useCallback-stable; depending on the object itself
     // would re-run this loader every render (a refetch loop), so it's omitted.
   }, [attemptId, navigate]);
@@ -255,6 +293,15 @@ export function Session() {
     submittedRef.current = true;
     setSubmitting(true);
     setError(null);
+    // The internet is down (or the school's server can't be reached): don't block the student. Their answers, and the fact that
+    // they finished, are kept on this computer and handed in the moment the connection is back — by the receipt page, by the
+    // browser's background sender, or the next time Oriole is opened. The receipt page tells them exactly where things stand.
+    const finishLater = async () => {
+      await markFinished(attemptId);
+      void requestBackgroundDelivery(0);
+      if (document.fullscreenElement) await document.exitFullscreen().catch(() => {});
+      navigate(`/attempts/${attemptId}/receipt`, { replace: true, state: { auto } });
+    };
     try {
       await offlineWrites.current;
       // Make sure every buffered answer is persisted before we grade.
@@ -263,15 +310,20 @@ export function Session() {
 
       // Sync any offline-stored data (IndexedDB)
       const recovered = await offlineSync.syncNow();
-      if (!auto && (!saved || !recovered)) throw new Error("Some answers are still waiting to save. Reconnect and try submitting again.");
+      if (!saved || !recovered) { await finishLater(); return; }
 
       // Also flush any batched data
       if (useBatching) await batch.flushNow();
 
-      await api.post(`/attempts/${attemptId}/submit`);
+      try {
+        await api.post(`/attempts/${attemptId}/submit`);
+      } catch (e) {
+        if (isNetworkFailure(e)) { await finishLater(); return; }
+        throw e;
+      }
 
       // Cleanup offline storage after successful submit
-      if (saved && recovered) await offlineSync.cleanup();
+      await offlineSync.cleanup();
 
       if (document.fullscreenElement) await document.exitFullscreen().catch(() => {});
       navigate(`/attempts/${attemptId}/result`, { replace: true, state: { auto, justSubmitted: true } });
@@ -921,10 +973,10 @@ export function Session() {
 
 function SaveChip({ state }: { state: "saved" | "saving" | "error" | "offline" }) {
   const map = {
-    saved:   { icon: Check,        text: "Saved",             cls: "text-emerald-400" },
-    saving:  { icon: CloudUpload,  text: "Saving…",           cls: "text-[var(--muted)]" },
-    error:   { icon: CloudOff,     text: "Reconnecting…",     cls: "text-amber-400" },
-    offline: { icon: WifiOff,      text: "Offline — saved locally", cls: "text-amber-400" },
+    saved:   { icon: Check,        text: "Received by school", cls: "text-emerald-400" },
+    saving:  { icon: CloudUpload,  text: "Sending…",           cls: "text-[var(--muted)]" },
+    error:   { icon: CloudOff,     text: "Saved on this computer — reconnecting…", cls: "text-amber-400" },
+    offline: { icon: WifiOff,      text: "Offline — saved on this computer", cls: "text-amber-400" },
   } as const;
   const { icon: Icon, text, cls } = map[state];
   return (

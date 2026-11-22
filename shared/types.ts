@@ -807,6 +807,11 @@ export interface Answer {
   /** When the student set this answer, on their own device (ms). Used so an older copy that arrives late can't overwrite a
    *  newer one (see server/answerOrder.ts). */
   clientSavedAt?: number;
+  /** True when this answer reached the server only after the exam had closed (a connection drop held it back on the student's
+   *  computer). It was written before the deadline, but the teacher can see it arrived late. */
+  recoveredLate?: boolean;
+  /** When the server received a recovered answer (ISO). */
+  receivedAt?: string;
 }
 
 /** The complete set of proctoring event types the client may report. Used both as

@@ -8,6 +8,23 @@ import { reportMaintenance } from "./maintenance";
 // than a warm response (~0.4s) and a normal cold start, but bounded.
 const DEFAULT_TIMEOUT_MS = 25_000;
 
+/** An error the SERVER answered with (it was reached). Plain errors from fetch itself (no connection, timeout) are not ApiErrors. */
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+/** True when a failed request means "we could not reach the server (or it is down)", as opposed to "the server said no". In that
+ *  case nothing is wrong with the data: keep it on the computer and send it again later. */
+export function isNetworkFailure(e: unknown): boolean {
+  if (e instanceof ApiError) return e.status === 0 || e.status === 502 || e.status === 503 || e.status === 504;
+  return true; // fetch rejected (offline, DNS, timeout, aborted)
+}
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const res = await fetch(`/api${path}`, {
     headers: { "Content-Type": "application/json" },
@@ -28,7 +45,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     if (res.status === 503 && (data as { maintenance?: boolean } | null)?.maintenance) {
       reportMaintenance((data as { error?: string }).error || "The platform is temporarily down for maintenance.");
     }
-    throw new Error((data as { error?: string })?.error || `Request failed (${res.status})`);
+    throw new ApiError((data as { error?: string })?.error || `Request failed (${res.status})`, res.status);
   }
   reportMaintenance(null);
   return data as T;

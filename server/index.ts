@@ -17,6 +17,7 @@ import { renderEmailTemplate, EMAIL_TEMPLATE_DEFS } from "./emailTemplates.ts";
 import { buildExamsOverview } from "./examsOverview.ts";
 import { placeStudentsInClasses, addStudentToClass, removeFromClassNamed, classKey } from "./autoClass.ts";
 import { isStaleAnswer, trustedStamp } from "./answerOrder.ts";
+import { decideIntake } from "./answerIntake.ts";
 import { parseCsvRows } from "../shared/csv.ts";
 import { inStartGrace, isStartGraceType, START_GRACE_NOTE } from "../shared/startGrace.ts";
 import { sendSms, smsEnabled, smsStatus, recentSms } from "./sms.ts";
@@ -24,7 +25,7 @@ import {
   clearSession, currentUser, issueSession, requireAuth, requireRole, requireRoles, toSafeUser,
   issuePending2fa, pending2faUserId, clearPending2fa, requirePermission, resolvePermissions,
   resolveCustomRolePermissions, permissionOverreach, passwordSetupToken, verifyPasswordSetupToken, passwordResetToken, verifyPasswordResetToken,
-  currentImpersonatorId, currentSessionId,
+  currentImpersonatorId, currentSessionId, deliveryToken, verifyDeliveryToken,
 } from "./auth.ts";
 import {
   issueSuperAdminSession, currentSuperAdmin, requireSuperAdmin, requireSuperAdminOwner, clearSuperAdminSession, toSafeSuperAdmin,
@@ -286,6 +287,16 @@ app.use("/api", apiLimiter); // global API rate limit
 // Never let a proxy/browser cache API responses — a cached /auth/me (user:null)
 // would log users out on refresh, and stale data would mask updates.
 app.use("/api", (_req, res, next) => { res.setHeader("Cache-Control", "no-store"); next(); });
+// Remember when each open exam attempt's page last talked to the server (only before its deadline) — late recovery of saved
+// answers needs to know whether the student was really cut off (see lateRecovery.ts).
+app.use("/api/attempts/:id", (req, _res, next) => {
+  try {
+    const user = currentUser(req);
+    const attempt = user ? db.data!.attempts.find((a) => a.id === req.params.id && a.candidateId === user.id) : undefined;
+    if (attempt) noteContact(attempt);
+  } catch { /* never hold a request up over this */ }
+  next();
+});
 // Maintenance-mode gate — real enforcement (503s every tenant-facing route),
 // not a cosmetic banner. See PlatformMaintenance's doc comment (shared/types.ts)
 // and isMaintenanceExempt (server/security.ts) for the always-reachable paths.
@@ -2754,7 +2765,7 @@ app.post("/api/attempts", requireAuth, async (req, res) => {
   const existingAnswers = (await answerStore.forAttempt(attempt!.id))
     .map((a) => ({ questionId: a.questionId, value: a.value }));
 
-  res.json({ attempt, exam: examForStudent(exam), questions, answers: existingAnswers, deadlineAt: new Date(attemptDeadlineMs(attempt!)).toISOString(), serverNow: now(), codeRunner: codeRunnerEnabled() });
+  res.json({ attempt, exam: examForStudent(exam), questions, answers: existingAnswers, deadlineAt: new Date(attemptDeadlineMs(attempt!)).toISOString(), serverNow: now(), codeRunner: codeRunnerEnabled(), deliveryToken: deliveryToken(attempt!.id, user.id) });
 });
 
 // Code execution is OFF by default — the Run/Test buttons stay hidden until an
@@ -2789,7 +2800,7 @@ app.get("/api/attempts/:id", requireAuth, async (req, res) => {
   const questions = servedPublicQuestions(attempt);
   const answers = (await answerStore.forAttempt(attempt.id))
     .map((a) => ({ questionId: a.questionId, value: a.value }));
-  res.json({ attempt, exam: examForStudent(exam), questions, answers, deadlineAt: new Date(attemptDeadlineMs(attempt)).toISOString(), serverNow: now(), codeRunner: codeRunnerEnabled() });
+  res.json({ attempt, exam: examForStudent(exam), questions, answers, deadlineAt: new Date(attemptDeadlineMs(attempt)).toISOString(), serverNow: now(), codeRunner: codeRunnerEnabled(), deliveryToken: deliveryToken(attempt.id, user.id) });
 });
 
 // Lightweight control channel the candidate's exam polls for live proctor actions.
@@ -2951,40 +2962,80 @@ app.get("/api/attempts/:id/media/:assetId", requireAuth, async (req, res) => {
   serveMediaAsset(res, asset);
 });
 
-app.post("/api/attempts/:id/answer", requireAuth, async (req, res) => {
-  const user = currentUser(req)!;
-  const attempt = db.data!.attempts.find((a) => a.id === req.params.id && a.candidateId === user.id);
-  if (!attempt) return res.status(404).json({ error: "Attempt not found." });
+/** When the server last heard from each OPEN attempt's exam page, before the deadline (see lateRecovery.ts). In memory: after a
+ *  restart it is empty, and an unknown value is never held against a student. Entries are dropped after 4 days. */
+const lastContact = new Map<string, number>();
+setInterval(() => {
+  const cutoff = Date.now() - 4 * 24 * 60 * 60 * 1000;
+  for (const [id, at] of lastContact) if (at < cutoff) lastContact.delete(id);
+}, 60 * 60 * 1000).unref();
+
+/** Notes that this open attempt's page just talked to the server. After the deadline it never moves, so contact that only
+ *  happens once time has run out (for example the page reconnecting and sending its saved answers) doesn't count as "online". */
+function noteContact(attempt: Attempt) {
+  if (attempt.status === "in_progress" && Date.now() <= attemptDeadlineMs(attempt)) lastContact.set(attempt.id, Date.now());
+}
+
+/** What happened to one answer that a student's computer handed in. `status` is the HTTP status the signed-in route answers with. */
+interface AnswerOutcome { status: number; body: Record<string, unknown>; recoveredPrompt?: string }
+
+/**
+ * Saves ONE answer for an attempt. Shared by the signed-in route (POST /api/attempts/:id/answer) and the delivery route
+ * (POST /api/deliver), so both follow exactly the same rules:
+ *  - while the exam is open, the usual checks (Safe Exam Browser, the deadline, a question that was really served);
+ *  - once it has closed, an answer written on the student's computer BEFORE the deadline is still accepted for a few days
+ *    (see lateSyncEligible), marked "recovered late" so the teacher can see it, and the score is brought up to date.
+ * `viaDelivery` means the request carries no sign-in (it came with a delivery token): the Safe Exam Browser check is then
+ * skipped only for a CLOSED exam, where nothing about the exam is being shown or answered any more.
+ */
+async function acceptAnswer(
+  attempt: Attempt,
+  input: { questionId?: unknown; value?: unknown; clientSavedAt?: unknown },
+  opts: { req: Request; viaDelivery?: boolean },
+): Promise<AnswerOutcome> {
+  const { questionId, value, clientSavedAt } = input;
   const deadline = attemptDeadlineMs(attempt);
-  const { questionId, value, clientSavedAt } = req.body ?? {};
-  const lateSync = attempt.status !== "in_progress" && lateSyncEligible(attempt, deadline, clientSavedAt);
-  if (attempt.status !== "in_progress" && !lateSync) return res.status(409).json({ error: "Attempt already submitted." });
-  const examForAnswer = db.data!.exams.find((e) => e.id === attempt.examId);
-  const sebAns = verifySeb(req, examForAnswer);
-  if (!sebAns.ok) return res.status(403).json({ error: sebAns.reason, sebRequired: true });
+  const closed = attempt.status !== "in_progress";
+  // Take it, take it as a late recovery, or refuse it (see answerIntake.ts). A late answer needs a believable "written at" time
+  // AND proof of an outage: the server stopped hearing from the student's exam page before the deadline. A student who was online
+  // right up to the deadline has nothing to recover, and a late answer from them would only be a way to edit after the exam.
+  const decision = decideIntake({
+    closed, deadlineMs: deadline, nowMs: Date.now(), clientSavedAt, lastContactMs: lastContact.get(attempt.id),
+    lateEligible: closed && lateSyncEligible(attempt, deadline, clientSavedAt),
+  });
+  const lateSync = decision === "late";
+  const gapRecovery = decision === "gap";
+  if (decision === "closed") return { status: 409, body: { error: "Attempt already submitted." } };
+  const exam = db.data!.exams.find((e) => e.id === attempt.examId);
+  if (!(opts.viaDelivery && closed)) {
+    const seb = verifySeb(opts.req, exam);
+    if (!seb.ok) return { status: 403, body: { error: seb.reason, sebRequired: true } };
+  }
   // Hard close: no answers accepted once the server-side deadline has passed
-  // — unless this is a legitimate late-grace catch-up (checked above).
-  if (Date.now() > deadline && !lateSync) return res.status(409).json({ error: "Time is up — this exam has closed." });
+  // — unless this is a legitimate late recovery (decided above).
+  if (decision === "timeup") return { status: 409, body: { error: "Time is up — this exam has closed." } };
+  if (typeof questionId !== "string") return { status: 400, body: { error: "Invalid question." } };
   const question = servedQuestions(attempt).find((q) => q.id === questionId);
-  if (!question) return res.status(400).json({ error: "Invalid question." });
+  if (!question) return { status: 400, body: { error: "Invalid question." } };
   if (question.type === "file_upload" && value) {
     const v = await validateUploadAnswer(String(value));
-    if (!v.ok) return res.status(400).json({ error: v.reason });
+    if (!v.ok) return { status: 400, body: { error: v.reason } };
   }
 
   // The stored answer with the new value (or a new one whose id is fixed by attempt + question, so two first saves arriving at
   // once end up as ONE row). It carries the stored answer's "set at" time, which is what the next check compares against.
   const answer = await answerStore.prepareResponse(attempt.id, questionId, value);
   // A copy of this answer that was set before the stored one (it took the slower route here) must not overwrite it.
-  if (isStaleAnswer(answer.clientSavedAt, clientSavedAt)) return res.json({ ok: true, stale: true });
+  if (isStaleAnswer(answer.clientSavedAt, clientSavedAt)) return { status: 200, body: { ok: true, stale: true } };
   const answerStamp = trustedStamp(clientSavedAt);
   if (answerStamp !== undefined) answer.clientSavedAt = answerStamp;
+
+  if (lateSync || gapRecovery) { answer.recoveredLate = true; answer.receivedAt = now(); }
 
   if (lateSync) {
     // Re-grade just this one answer and refresh the attempt's aggregate score
     // — the attempt is already submitted, so every other already-graded
     // answer is left untouched rather than re-running the whole exam's grading.
-    const exam = db.data!.exams.find((e) => e.id === attempt.examId);
     const r = gradeOne(paramComputed(question, attempt), answer.value, { negativeMarking: exam?.negativeMarking ?? 0, partialCredit: exam?.partialCredit ?? false });
     answer.awardedPoints = r.awarded;
     answer.correct = r.correct;
@@ -2999,12 +3050,59 @@ app.post("/api/attempts/:id/answer", requireAuth, async (req, res) => {
       if (cert) await db.upsert("certificates", cert);
     }
     await db.upsert("attempts", attempt);
-    await recordAudit(req, "attempt.late_sync_accepted", `${attempt.id} · ${question.prompt.slice(0, 60)}`);
-    return res.json({ ok: true, lateSync: true });
+    return { status: 200, body: { ok: true, lateSync: true }, recoveredPrompt: question.prompt.slice(0, 60) };
   }
 
   await answerStore.upsert(answer);
-  res.json({ ok: true });
+  return { status: 200, body: { ok: true, ...(gapRecovery ? { lateSync: true } : {}) }, recoveredPrompt: gapRecovery ? question.prompt.slice(0, 60) : undefined };
+}
+
+app.post("/api/attempts/:id/answer", requireAuth, async (req, res) => {
+  const user = currentUser(req)!;
+  const attempt = db.data!.attempts.find((a) => a.id === req.params.id && a.candidateId === user.id);
+  if (!attempt) return res.status(404).json({ error: "Attempt not found." });
+  const out = await acceptAnswer(attempt, req.body ?? {}, { req });
+  if (out.recoveredPrompt !== undefined) await recordAudit(req, "attempt.late_sync_accepted", `${attempt.id} · ${out.recoveredPrompt}`);
+  res.status(out.status).json(out.body);
+});
+
+/**
+ * Hands in the saved answers of ONE attempt, authenticated by the attempt's delivery token instead of a sign-in. This is how
+ * answers still arrive when the student's browser is closed or signed out: the computer keeps the token with the answers, and
+ * its background sender (or the page, next time Oriole is opened) posts them here. The token only works for that one attempt,
+ * and every answer goes through the same rules as the normal route (acceptAnswer); an exam that has not closed still needs
+ * Safe Exam Browser when the exam requires it.
+ */
+app.post("/api/deliver", async (req, res) => {
+  const who = verifyDeliveryToken(req.body?.token);
+  if (!who) return res.status(401).json({ error: "This delivery link is not valid or has expired." });
+  const user = db.data!.users.find((u) => u.id === who.userId && u.role === "candidate");
+  const attempt = user ? db.data!.attempts.find((a) => a.id === who.attemptId && a.candidateId === user.id) : undefined;
+  if (!user || !attempt) return res.status(404).json({ error: "Attempt not found." });
+  if (user.tenantId && db.data!.tenants.find((t) => t.id === user.tenantId)?.status === "suspended") return res.status(403).json({ error: "This school's account is suspended." });
+
+  const answers: { questionId?: unknown; value?: unknown; savedAt?: unknown }[] = Array.isArray(req.body?.answers) ? req.body.answers.slice(0, 500) : [];
+  const results: { questionId: unknown; ok: boolean; status: number; stale?: boolean; late?: boolean; error?: string }[] = [];
+  let recovered = 0;
+  for (const a of answers) {
+    const out = await acceptAnswer(attempt, { questionId: a?.questionId, value: a?.value, clientSavedAt: a?.savedAt }, { req, viaDelivery: true });
+    const ok = out.status === 200;
+    if (out.recoveredPrompt !== undefined) recovered++;
+    results.push({ questionId: a?.questionId, ok, status: out.status, stale: out.body.stale === true || undefined, late: out.body.lateSync === true || undefined, error: ok ? undefined : String(out.body.error ?? "Not accepted.") });
+  }
+  if (recovered > 0) {
+    await auditStore.add({ id: nanoid(10), at: now(), tenantId: user.tenantId, actorId: user.id, actorName: user.name, action: "attempt.late_sync_accepted", target: `${attempt.id} · ${recovered} answer${recovered === 1 ? "" : "s"} delivered after the exam closed` });
+  }
+
+  // The student finished while offline: finish the attempt now, exactly as the normal Submit does (an attempt that has already
+  // closed is left as it is).
+  let finishError: string | undefined;
+  if (req.body?.finish === true && attempt.status === "in_progress") {
+    const seb = verifySeb(req, db.data!.exams.find((e) => e.id === attempt.examId));
+    if (seb.ok) await finalizeSubmission(attempt);
+    else finishError = seb.reason;
+  }
+  res.json({ results, attemptStatus: attempt.status, finished: attempt.status === "submitted", finishError });
 });
 
 app.post("/api/attempts/:id/proctor-event", requireAuth, async (req, res) => {
@@ -3548,16 +3646,9 @@ app.post("/api/attempts/:id/wake-lock-event", requireAuth, async (req, res) => {
   res.status(400).json({ error: "Unknown wake-lock event type." });
 });
 
-app.post("/api/attempts/:id/submit", requireAuth, async (req, res) => {
-  const user = currentUser(req)!;
-  const attempt = db.data!.attempts.find((a) => a.id === req.params.id && a.candidateId === user.id);
-  if (!attempt) return res.status(404).json({ error: "Attempt not found." });
-  if (attempt.status === "submitted") {
-    return res.json({ attempt });
-  }
-  const examForSubmit = db.data!.exams.find((e) => e.id === attempt.examId);
-  const sebSub = verifySeb(req, examForSubmit);
-  if (!sebSub.ok) return res.status(403).json({ error: sebSub.reason, sebRequired: true });
+/** Grades an open attempt and marks it submitted (certificate, notification and all). Shared by the Submit button's route and the
+ *  delivery route (a student who finished while offline). */
+async function finalizeSubmission(attempt: Attempt) {
   const answers = await answerStore.forAttempt(attempt.id);
   const { passed, needsReview } = gradeAttempt(attempt, answers);
 
@@ -3575,6 +3666,20 @@ app.post("/api/attempts/:id/submit", requireAuth, async (req, res) => {
   // Auto-graded results are available immediately → notify. Pending-review
   // results are emailed later, when a grader releases them.
   if (!needsReview) void notifyResultReleased(attempt);
+  return { certificate, needsReview };
+}
+
+app.post("/api/attempts/:id/submit", requireAuth, async (req, res) => {
+  const user = currentUser(req)!;
+  const attempt = db.data!.attempts.find((a) => a.id === req.params.id && a.candidateId === user.id);
+  if (!attempt) return res.status(404).json({ error: "Attempt not found." });
+  if (attempt.status === "submitted") {
+    return res.json({ attempt });
+  }
+  const examForSubmit = db.data!.exams.find((e) => e.id === attempt.examId);
+  const sebSub = verifySeb(req, examForSubmit);
+  if (!sebSub.ok) return res.status(403).json({ error: sebSub.reason, sebRequired: true });
+  const { certificate, needsReview } = await finalizeSubmission(attempt);
   res.json({ attempt, certificate, pendingReview: needsReview });
 });
 
@@ -5096,6 +5201,7 @@ app.get("/api/admin/attempts/:id", requirePermission("monitor.view"), async (req
       yourAnswer: displayAnswer(q, ans?.value), correctAnswer: displayCorrect(q), correct: ans?.correct ?? false,
       awardedPoints: ans?.awardedPoints ?? 0,
       needsReview: ans?.needsReview ?? false,
+      recoveredLate: ans?.recoveredLate ?? false,
       gradedBy: ans?.gradedBy ?? "auto",
       feedback: ans?.feedback ?? null,
       rubric: q.rubric ?? null,

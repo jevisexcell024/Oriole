@@ -64,7 +64,7 @@ export function OfflineIndicator({
       bg: "bg-amber-500/15",
       text: "text-amber-400",
       ring: "ring-amber-500/30",
-      label: `${unsyncedCount} pending`,
+      label: `${unsyncedCount} not sent yet`,
       showDot: true,
     },
     offline: {
@@ -72,7 +72,7 @@ export function OfflineIndicator({
       bg: "bg-orange-500/15",
       text: "text-orange-400",
       ring: "ring-orange-500/30",
-      label: "Saved locally",
+      label: "Saved on this computer",
       showDot: true,
     },
     error: {

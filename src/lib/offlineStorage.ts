@@ -14,7 +14,12 @@
 import { openDB, type IDBPDatabase } from "idb";
 
 const DB_NAME = "orcalis_offline";
-const DB_VERSION = 1;
+// Version 2 adds the saved copy of the exam ("packages") and the small "delivery" record (see the section further down). The
+// background sender in public/sw.js reads this same database, so the names here and there must stay in step.
+const DB_VERSION = 2;
+
+/** The cache that holds an exam's pictures, audio and video so they still show when the internet is down (see public/sw.js). */
+export const EXAM_MEDIA_CACHE = "orcalis-exam-media-v1";
 
 // Store names
 const STORES = {
@@ -23,6 +28,8 @@ const STORES = {
   EVENTS: "events",
   GEOFENCE: "geofence",
   META: "meta",
+  PACKAGES: "packages",
+  DELIVERY: "delivery",
 } as const;
 
 export interface StoredAnswer {
@@ -33,6 +40,9 @@ export interface StoredAnswer {
   savedAt: number;
   synced: boolean;
   revision?: string;
+  /** The server refused this answer for good (for example it was written after time ran out). It stays on the computer only so
+   *  the student can be told; it is no longer retried. */
+  rejected?: boolean;
 }
 
 export interface StoredSnapshot {
@@ -119,6 +129,16 @@ async function getDb(): Promise<IDBPDatabase | null> {
         if (!db.objectStoreNames.contains(STORES.META)) {
           db.createObjectStore(STORES.META, { keyPath: "attemptId" });
         }
+
+        // The whole exam as it was served (questions, deadline…), so it can reopen without internet
+        if (!db.objectStoreNames.contains(STORES.PACKAGES)) {
+          db.createObjectStore(STORES.PACKAGES, { keyPath: "attemptId" });
+        }
+
+        // Small record per attempt: the delivery token and whether the student finished
+        if (!db.objectStoreNames.contains(STORES.DELIVERY)) {
+          db.createObjectStore(STORES.DELIVERY, { keyPath: "attemptId" });
+        }
       },
     })).catch((err) => {
       console.warn("IndexedDB unavailable, falling back to localStorage:", err);
@@ -179,7 +199,7 @@ export async function getUnsyncedAnswers(attemptId: string): Promise<StoredAnswe
   const db = await getDb();
   if (db) {
     const all = await db.getAllFromIndex(STORES.ANSWERS, "attemptId", attemptId);
-    return all.filter((a) => !a.synced);
+    return all.filter((a) => !a.synced && !a.rejected);
   }
 
   // Fallback: scan localStorage
@@ -189,11 +209,44 @@ export async function getUnsyncedAnswers(attemptId: string): Promise<StoredAnswe
     if (key?.startsWith(`orcalis_answer_${attemptId}:`)) {
       try {
         const answer = JSON.parse(localStorage.getItem(key) || "");
-        if (!answer.synced) answers.push(answer);
+        if (!answer.synced && !answer.rejected) answers.push(answer);
       } catch { /* ignore corrupt entries */ }
     }
   }
   return answers;
+}
+
+/** The answers of an attempt that the server refused for good (see StoredAnswer.rejected). */
+export async function getRejectedAnswers(attemptId: string): Promise<StoredAnswer[]> {
+  const db = await getDb();
+  if (db) return (await db.getAllFromIndex(STORES.ANSWERS, "attemptId", attemptId)).filter((a) => a.rejected);
+  const out: StoredAnswer[] = [];
+  if (typeof localStorage === "undefined") return out;
+  for (let i = 0; i < localStorage.length; i++) {
+    const key = localStorage.key(i);
+    if (key?.startsWith(`orcalis_answer_${attemptId}:`)) {
+      const a = lsGet<StoredAnswer>(key);
+      if (a?.rejected) out.push(a);
+    }
+  }
+  return out;
+}
+
+/** Marks an answer as refused for good — only if it is still the copy that was sent (see markAnswerSynced). */
+export async function markAnswerRejected(sent: StoredAnswer): Promise<void> {
+  const matches = (current: StoredAnswer | undefined | null): current is StoredAnswer =>
+    !!current && current.revision === sent.revision && current.savedAt === sent.savedAt && current.value === sent.value;
+  const db = await getDb();
+  if (db) {
+    const tx = db.transaction(STORES.ANSWERS, "readwrite");
+    const current = await tx.store.get(sent.id);
+    if (matches(current)) await tx.store.put({ ...current, rejected: true });
+    await tx.done;
+  } else {
+    const key = `orcalis_answer_${sent.id}`;
+    const current = lsGet<StoredAnswer>(key);
+    if (matches(current)) lsSet(key, { ...current, rejected: true });
+  }
 }
 
 /**
@@ -452,7 +505,7 @@ export async function markGeofenceSynced(ids: string[]): Promise<void> {
 
 /** Answers, snapshots and events of this attempt that have not been uploaded yet, counted from what is stored right now. */
 async function countUnsynced(db: IDBPDatabase, attemptId: string): Promise<number> {
-  const unsyncedAnswers = (await db.getAllFromIndex(STORES.ANSWERS, "attemptId", attemptId)).filter((a) => !a.synced).length;
+  const unsyncedAnswers = (await db.getAllFromIndex(STORES.ANSWERS, "attemptId", attemptId)).filter((a) => !a.synced && !a.rejected).length;
   const unsyncedSnapshots = (await db.getAllFromIndex(STORES.SNAPSHOTS, "attemptId", attemptId)).filter((s) => !s.synced).length;
   const unsyncedEvents = (await db.getAllFromIndex(STORES.EVENTS, "attemptId", attemptId)).filter((e) => !e.synced).length;
   return unsyncedAnswers + unsyncedSnapshots + unsyncedEvents;
@@ -494,6 +547,109 @@ export async function setAttemptExamTitle(attemptId: string, examTitle: string):
   await updateAttemptMeta(attemptId, examTitle);
 }
 
+// ==================== SAVED EXAM + DELIVERY ====================
+
+/** The exam as the server served it, kept on the computer so the exam page can reopen with no internet. */
+export interface StoredPackage {
+  attemptId: string;
+  /** When it was saved, by this computer's clock (ms) — with the server's time in `data`, it re-anchors the countdown. */
+  savedAt: number;
+  /** The server's load response for the attempt. */
+  data: unknown;
+}
+
+/** What it takes to hand the answers in later, with no sign-in: a token that works for this one attempt only, and whether the
+ *  student has pressed Finish (so the delivery should also finish the attempt). */
+export interface StoredDelivery {
+  attemptId: string;
+  token: string;
+  savedAt: number;
+  finishedAt?: number;
+}
+
+const pkgKey = (attemptId: string) => `orcalis_pkg_${attemptId}`;
+const deliveryKey = (attemptId: string) => `orcalis_delivery_${attemptId}`;
+
+function lsGet<T>(key: string): T | null {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : null;
+  } catch { return null; }
+}
+function lsSet(key: string, value: unknown): void {
+  try { if (typeof localStorage !== "undefined") localStorage.setItem(key, JSON.stringify(value)); } catch { /* storage full or blocked */ }
+}
+
+export async function savePackage(pkg: StoredPackage): Promise<void> {
+  const db = await getDb();
+  if (db) { await db.put(STORES.PACKAGES, pkg); return; }
+  lsSet(pkgKey(pkg.attemptId), pkg);
+}
+
+export async function loadPackage(attemptId: string): Promise<StoredPackage | null> {
+  const db = await getDb();
+  if (db) return ((await db.get(STORES.PACKAGES, attemptId)) as StoredPackage | undefined) ?? null;
+  return lsGet<StoredPackage>(pkgKey(attemptId));
+}
+
+export async function getDelivery(attemptId: string): Promise<StoredDelivery | null> {
+  const db = await getDb();
+  if (db) return ((await db.get(STORES.DELIVERY, attemptId)) as StoredDelivery | undefined) ?? null;
+  return lsGet<StoredDelivery>(deliveryKey(attemptId));
+}
+
+async function putDelivery(rec: StoredDelivery): Promise<void> {
+  const db = await getDb();
+  if (db) await db.put(STORES.DELIVERY, rec);
+  else lsSet(deliveryKey(rec.attemptId), rec);
+}
+
+/** Keeps the delivery token for an attempt (the server gives a fresh one each time the exam loads). Never forgets a Finish. */
+export async function saveDeliveryToken(attemptId: string, token: string): Promise<void> {
+  if (!token) return;
+  const existing = await getDelivery(attemptId);
+  await putDelivery({ attemptId, token, savedAt: Date.now(), finishedAt: existing?.finishedAt });
+}
+
+/** Remembers that the student pressed Finish (or time ran out) while the answers could not all be sent. */
+export async function markFinished(attemptId: string, at: number = Date.now()): Promise<void> {
+  const existing = await getDelivery(attemptId);
+  await putDelivery({ attemptId, token: existing?.token ?? "", savedAt: existing?.savedAt ?? Date.now(), finishedAt: existing?.finishedAt ?? at });
+}
+
+/** The attempts on this computer that still have something to hand in: answers not yet received, or a Finish not yet confirmed. */
+export async function listAttemptsAwaitingDelivery(): Promise<string[]> {
+  const ids = new Set<string>();
+  const db = await getDb();
+  if (db) {
+    for (const a of (await db.getAll(STORES.ANSWERS)) as StoredAnswer[]) if (!a.synced && !a.rejected) ids.add(a.attemptId);
+    for (const d of (await db.getAll(STORES.DELIVERY)) as StoredDelivery[]) if (d.finishedAt) ids.add(d.attemptId);
+  } else if (typeof localStorage !== "undefined") {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key) continue;
+      if (key.startsWith("orcalis_answer_")) {
+        const a = lsGet<StoredAnswer>(key);
+        if (a && !a.synced && !a.rejected && a.attemptId) ids.add(a.attemptId);
+      } else if (key.startsWith("orcalis_delivery_")) {
+        const d = lsGet<StoredDelivery>(key);
+        if (d?.finishedAt) ids.add(d.attemptId);
+      }
+    }
+  }
+  return [...ids];
+}
+
+/** Removes the cached pictures/audio/video of an attempt's questions. */
+export async function deleteExamMedia(attemptId: string): Promise<void> {
+  try {
+    if (typeof caches === "undefined") return;
+    const cache = await caches.open(EXAM_MEDIA_CACHE);
+    for (const req of await cache.keys()) if (req.url.includes(`/api/attempts/${attemptId}/media/`)) await cache.delete(req);
+  } catch { /* nothing cached, or the Cache API is not available */ }
+}
+
 // ==================== CLEANUP ====================
 
 /**
@@ -502,6 +658,9 @@ export async function setAttemptExamTitle(attemptId: string, examTitle: string):
 export async function cleanupAttempt(attemptId: string): Promise<void> {
   const db = await getDb();
   if (db) {
+    await db.delete(STORES.PACKAGES, attemptId);
+    await db.delete(STORES.DELIVERY, attemptId);
+
     // Delete all data for this attempt
     const answers = await db.getAllFromIndex(STORES.ANSWERS, "attemptId", attemptId);
     for (const a of answers) await db.delete(STORES.ANSWERS, a.id);
@@ -527,6 +686,8 @@ export async function cleanupAttempt(attemptId: string): Promise<void> {
     }
   }
   keysToRemove.forEach((k) => localStorage.removeItem(k));
+
+  await deleteExamMedia(attemptId);
 }
 
 /**
