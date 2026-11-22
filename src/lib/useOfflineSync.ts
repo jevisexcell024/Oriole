@@ -79,6 +79,16 @@ export function useOfflineSync(options: UseOfflineSyncOptions) {
   });
 
   const syncingRef = useRef(false);
+  // The callbacks the page passes in are usually inline functions, new on every render. They are read through refs so they never
+  // change what the effects below depend on — otherwise the "initial recovery and sync" effect re-ran after every render, each
+  // run changed the state, and that caused the next render (a loop: the flashing "Syncing…" / "1 pending" in the exam header).
+  const onRecoveryRef = useRef(onRecovery);
+  onRecoveryRef.current = onRecovery;
+  const onSyncCompleteRef = useRef(onSyncComplete);
+  onSyncCompleteRef.current = onSyncComplete;
+  // Set when an answer is queued; a sync clears it when it starts. If it is set again by the time that sync ends, an answer
+  // arrived mid-sync and must go up straight away rather than waiting for the 30-second check.
+  const dirtyRef = useRef(false);
   const offlineStartRef = useRef<number | null>(null);
   const offlineTotalRef = useRef(0);
   const retryTimerRef = useRef<number | undefined>(undefined);
@@ -116,7 +126,7 @@ export function useOfflineSync(options: UseOfflineSyncOptions) {
   const updateUnsyncedCount = useCallback(async () => {
     if (!attemptId) return;
     const count = await getUnsyncedCount(attemptId);
-    setState((s) => ({ ...s, unsyncedCount: count }));
+    setState((s) => (s.unsyncedCount === count ? s : { ...s, unsyncedCount: count })); // same number: no new state, no re-render
   }, [attemptId]);
 
   /**
@@ -128,7 +138,8 @@ export function useOfflineSync(options: UseOfflineSyncOptions) {
     }
 
     syncingRef.current = true;
-    setState((s) => ({ ...s, status: "syncing" }));
+    dirtyRef.current = false;
+    setState((s) => (s.status === "syncing" ? s : { ...s, status: "syncing" }));
 
     let allSynced = true;
 
@@ -207,13 +218,19 @@ export function useOfflineSync(options: UseOfflineSyncOptions) {
 
       if (allSynced) {
         consecutiveFailures.current = 0;
+        // An answer that came in while this sync was running is not "pending": it goes up in a moment (below).
+        const answerArrivedMidSync = dirtyRef.current;
         setState((s) => ({
           ...s,
-          status: s.unsyncedCount === 0 ? "online" : "pending",
+          status: s.unsyncedCount === 0 || answerArrivedMidSync ? "online" : "pending",
           lastSyncAt: Date.now(),
           lastError: null,
         }));
-        onSyncComplete?.();
+        onSyncCompleteRef.current?.();
+        if (answerArrivedMidSync && navigator.onLine) {
+          if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+          retryTimerRef.current = window.setTimeout(() => void sync(), 300);
+        }
       } else {
         throw new Error("Some items failed to sync");
       }
@@ -238,7 +255,7 @@ export function useOfflineSync(options: UseOfflineSyncOptions) {
     } finally {
       syncingRef.current = false;
     }
-  }, [attemptId, enabled, updateUnsyncedCount, onSyncComplete]);
+  }, [attemptId, enabled, updateUnsyncedCount]);
 
   /**
    * Force sync all data now, with retries.
@@ -259,6 +276,7 @@ export function useOfflineSync(options: UseOfflineSyncOptions) {
     async (questionId: string, value: string) => {
       if (!attemptId) return;
       await saveAnswer(attemptId, questionId, value);
+      dirtyRef.current = true; // if a sync is running right now, it sends this one when it ends
       await updateUnsyncedCount();
 
       if (navigator.onLine && !syncingRef.current) {
@@ -319,11 +337,11 @@ export function useOfflineSync(options: UseOfflineSyncOptions) {
     }
 
     if (Object.keys(recovered).length > 0) {
-      onRecovery?.(recovered);
+      onRecoveryRef.current?.(recovered);
     }
 
     return recovered;
-  }, [attemptId, onRecovery]);
+  }, [attemptId]);
 
   /**
    * Cleanup after successful submit.
@@ -408,6 +426,20 @@ export function useOfflineSync(options: UseOfflineSyncOptions) {
     recoverAnswers,
     cleanup,
   };
+}
+
+/**
+ * True only once `active` has stayed true for `ms` milliseconds without a break. Used so a short-lived state (an answer
+ * waiting a moment to upload) doesn't flash on screen; it only shows if it lasts.
+ */
+export function useSustained(active: boolean, ms: number): boolean {
+  const [held, setHeld] = useState(false);
+  useEffect(() => {
+    if (!active) { setHeld(false); return; }
+    const t = window.setTimeout(() => setHeld(true), ms);
+    return () => window.clearTimeout(t);
+  }, [active, ms]);
+  return active && held;
 }
 
 /**

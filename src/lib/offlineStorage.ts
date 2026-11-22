@@ -446,6 +446,14 @@ export async function markGeofenceSynced(ids: string[]): Promise<void> {
 
 // ==================== METADATA ====================
 
+/** Answers, snapshots and events of this attempt that have not been uploaded yet, counted from what is stored right now. */
+async function countUnsynced(db: IDBPDatabase, attemptId: string): Promise<number> {
+  const unsyncedAnswers = (await db.getAllFromIndex(STORES.ANSWERS, "attemptId", attemptId)).filter((a) => !a.synced).length;
+  const unsyncedSnapshots = (await db.getAllFromIndex(STORES.SNAPSHOTS, "attemptId", attemptId)).filter((s) => !s.synced).length;
+  const unsyncedEvents = (await db.getAllFromIndex(STORES.EVENTS, "attemptId", attemptId)).filter((e) => !e.synced).length;
+  return unsyncedAnswers + unsyncedSnapshots + unsyncedEvents;
+}
+
 /**
  * Update attempt metadata (last activity, unsynced count).
  */
@@ -455,17 +463,12 @@ async function updateAttemptMeta(attemptId: string, examTitle?: string): Promise
 
   const existing = await db.get(STORES.META, attemptId) as AttemptMeta | undefined;
 
-  // Count unsynced items
-  const unsyncedAnswers = (await db.getAllFromIndex(STORES.ANSWERS, "attemptId", attemptId)).filter((a) => !a.synced).length;
-  const unsyncedSnapshots = (await db.getAllFromIndex(STORES.SNAPSHOTS, "attemptId", attemptId)).filter((s) => !s.synced).length;
-  const unsyncedEvents = (await db.getAllFromIndex(STORES.EVENTS, "attemptId", attemptId)).filter((e) => !e.synced).length;
-
   const meta: AttemptMeta = {
     attemptId,
     examTitle: examTitle || existing?.examTitle || "Exam",
     startedAt: existing?.startedAt || Date.now(),
     lastActivity: Date.now(),
-    unsyncedCount: unsyncedAnswers + unsyncedSnapshots + unsyncedEvents,
+    unsyncedCount: await countUnsynced(db, attemptId),
   };
 
   await db.put(STORES.META, meta);
@@ -526,8 +529,11 @@ export async function cleanupAttempt(attemptId: string): Promise<void> {
  * Get total unsynced count for an attempt.
  */
 export async function getUnsyncedCount(attemptId: string): Promise<number> {
-  const meta = await getAttemptMeta(attemptId);
-  return meta?.unsyncedCount || 0;
+  // Counted from what is stored now, not read from the saved summary: the summary is only refreshed when something is saved, so
+  // after a successful upload it still said "1" and the exam header kept showing "1 pending".
+  const db = await getDb();
+  if (!db) return 0;
+  return countUnsynced(db, attemptId);
 }
 
 /**

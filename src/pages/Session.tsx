@@ -16,7 +16,7 @@ import { useBreakMusic } from "@/lib/breakMusic";
 import { useBandwidthManager } from "@/lib/bandwidthManager";
 import { getSnapshotConfig, captureAdaptiveSnapshot, getBandwidthModeLabel } from "@/lib/adaptiveSnapshot";
 import { useBatchedUploader, type ControlState } from "@/lib/batchedUploader";
-import { useOfflineSync } from "@/lib/useOfflineSync";
+import { useOfflineSync, useSustained } from "@/lib/useOfflineSync";
 import { CodeAnswer } from "@/components/CodeAnswer";
 import { Calculator } from "@/components/Calculator";
 import { MediaStimulus } from "@/components/MediaStimulus";
@@ -147,6 +147,9 @@ export function Session() {
       setAnswers((prev) => ({ ...prev, ...recovered }));
     },
   });
+
+  // "N pending" only shows once answers have been waiting a while — a moment between answering and the upload doesn't count.
+  const pendingLingers = useSustained(offlineSync.status === "pending", 8000);
 
   // Soft background music during a proctor-granted REST BREAK only (never a plain pause or a
   // geofence pause). The student can switch it off on the break screen; the choice is remembered.
@@ -607,7 +610,7 @@ export function Session() {
             {/* The detailed indicator only appears when the student needs to know something (offline, a failed sync, answers still
                 waiting). The routine background save after every answer ("syncing") stays on the quiet SaveChip, so the header
                 doesn't flash a blue "Syncing…" pill each time they answer. */}
-            {(offlineSync.status === "offline" || offlineSync.status === "error" || offlineSync.status === "pending") ? (
+            {(offlineSync.status === "offline" || offlineSync.status === "error" || pendingLingers) ? (
               <OfflineIndicator
                 status={offlineSync.status}
                 unsyncedCount={offlineSync.unsyncedCount}
