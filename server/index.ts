@@ -32,7 +32,7 @@ import { notifyAllTenantAdmins, notifyAllSuperAdmins, listNotificationsFor, mark
 import { generateSecret, verifyTotp, verifyTotpStep, otpauthUrl, generateBackupCodes } from "./totp.ts";
 import { tryEvalExpr } from "../shared/expr.ts";
 import { env, assertProductionEnv, BCRYPT_COST } from "./env.ts";
-import { securityHeaders, permissionsPolicy, sameOriginGuard, authLimiter, apiLimiter, twoFaLimiter, superAdminAuthLimiter, tenantRequestLimiter, assertSafeWebhookUrl, isMaintenanceExempt } from "./security.ts";
+import { securityHeaders, permissionsPolicy, sameOriginGuard, authLimiter, apiLimiter, twoFaLimiter, superAdminTwoFaLimiter, superAdminAuthLimiter, tenantRequestLimiter, assertSafeWebhookUrl, postWebhook, isMaintenanceExempt } from "./security.ts";
 import { logger, httpLogger } from "./logger.ts";
 import { encryptString, decryptString, encryptionEnabled } from "./crypto.ts";
 import { scheduleRetention, stopRetention } from "./retention.ts";
@@ -762,7 +762,7 @@ app.post("/api/super-admin/auth/login", validate(loginSchema), async (req, res) 
 });
 
 // Step 2 of a 2FA Super Admin login: verify the authenticator code.
-app.post("/api/super-admin/auth/2fa/verify", twoFaLimiter, validate(twoFaCodeSchema), async (req, res) => {
+app.post("/api/super-admin/auth/2fa/verify", superAdminTwoFaLimiter, validate(twoFaCodeSchema), async (req, res) => {
   const sid = pendingSuperAdmin2faId(req);
   if (!sid) return res.status(401).json({ error: "Your sign-in session expired. Please log in again." });
   const superAdmin = db.data!.superAdmins.find((s) => s.id === sid);
@@ -2966,12 +2966,7 @@ app.post("/api/attempts/:id/answer", requireAuth, async (req, res) => {
     if (!v.ok) return res.status(400).json({ error: v.reason });
   }
 
-  let answer = await answerStore.forAttemptQuestion(attempt.id, questionId);
-  if (answer) {
-    answer.value = String(value ?? "");
-  } else {
-    answer = { id: nanoid(10), attemptId: attempt.id, questionId, value: String(value ?? ""), correct: null };
-  }
+  const answer = await answerStore.prepareResponse(attempt.id, questionId, value);
 
   if (lateSync) {
     // Re-grade just this one answer and refresh the attempt's aggregate score
@@ -3187,12 +3182,7 @@ app.post("/api/attempts/:id/batch", requireAuth, async (req, res) => {
         }
       }
 
-      let answer = await answerStore.forAttemptQuestion(attempt.id, questionId);
-      if (answer) {
-        answer.value = String(value ?? "");
-      } else {
-        answer = { id: nanoid(10), attemptId: attempt.id, questionId, value: String(value ?? ""), correct: null };
-      }
+      const answer = await answerStore.prepareResponse(attempt.id, questionId, value);
 
       if (lateSync) {
         const r = gradeOne(paramComputed(question, attempt), answer.value, {
@@ -3566,6 +3556,7 @@ app.get("/api/attempts/:id/result", requireAuth, async (req, res) => {
   const user = currentUser(req)!;
   const attempt = db.data!.attempts.find((a) => a.id === req.params.id && a.candidateId === user.id);
   if (!attempt) return res.status(404).json({ error: "Attempt not found." });
+  if (attempt.status !== "submitted") return res.status(409).json({ error: "Results are available after submission." });
   const exam = db.data!.exams.find((e) => e.id === attempt.examId)!;
   const pendingReview = attempt.gradingStatus === "pending_review";
   // Scheduled release: hold the score from the student until the release time
@@ -6761,15 +6752,12 @@ function dispatchWebhook(tenantId: string | null, event: WebhookEvent, data: Rec
   if (hooks.length === 0) return;
   const body = JSON.stringify({ event, at: now(), data });
   void Promise.all(hooks.map(async (w) => {
-    if (!(await assertSafeWebhookUrl(w.url))) { w.lastStatus = 0; w.lastAt = now(); return; }
     try {
-      const res = await fetch(w.url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-orcalis-event": event, "x-orcalis-signature": sign(decryptString(w.secret) ?? w.secret, body) },
-        body,
-        signal: AbortSignal.timeout(8000),
-      });
-      w.lastStatus = res.status;
+      w.lastStatus = await postWebhook(w.url, {
+        "Content-Type": "application/json",
+        "x-orcalis-event": event,
+        "x-orcalis-signature": sign(decryptString(w.secret) ?? w.secret, body),
+      }, body);
     } catch { w.lastStatus = 0; }
     w.lastAt = now();
   })).then(() => db.upsert("settings", s)).catch(() => { /* best-effort */ });

@@ -87,6 +87,7 @@ export function Session() {
   // navigation when the exam's "remember state between questions" setting is on.
   const [calcState, setCalcState] = useState<CalcState>(INITIAL_CALC_STATE);
 
+  const offlineWrites = useRef<Promise<void>>(Promise.resolve());
   const sync = useAnswerSync(attemptId);
   const reader = useReadAloud();
   const bandwidth = useBandwidthManager();
@@ -246,13 +247,16 @@ export function Session() {
     if (submittedRef.current || !attemptId) return;
     submittedRef.current = true;
     setSubmitting(true);
+    setError(null);
     try {
+      await offlineWrites.current;
       // Make sure every buffered answer is persisted before we grade.
       // Try multiple sync mechanisms to ensure nothing is lost.
-      await sync.flushNow();
+      const saved = await sync.flushNow();
 
       // Sync any offline-stored data (IndexedDB)
-      await offlineSync.syncNow();
+      const recovered = await offlineSync.syncNow();
+      if (!auto && (!saved || !recovered)) throw new Error("Some answers are still waiting to save. Reconnect and try submitting again.");
 
       // Also flush any batched data
       if (useBatching) await batch.flushNow();
@@ -260,7 +264,7 @@ export function Session() {
       await api.post(`/attempts/${attemptId}/submit`);
 
       // Cleanup offline storage after successful submit
-      await offlineSync.cleanup();
+      if (saved && recovered) await offlineSync.cleanup();
 
       if (document.fullscreenElement) await document.exitFullscreen().catch(() => {});
       navigate(`/attempts/${attemptId}/result`, { replace: true, state: { auto, justSubmitted: true } });
@@ -474,10 +478,12 @@ export function Session() {
   }, [data, proctored, attemptId]);
 
   const saveAnswer = (questionId: string, value: string) => {
+    if (submittedRef.current) return;
     setAnswers((prev) => ({ ...prev, [questionId]: value }));
     sync.setAnswer(questionId, value); // resilient: buffered, retried, persisted
     // Also save to IndexedDB for extra durability (crash recovery)
-    offlineSync.queueAnswer(questionId, value);
+    offlineWrites.current = Promise.allSettled([offlineWrites.current, offlineSync.queueAnswer(questionId, value)])
+      .then(() => undefined);
   };
 
   const toggleFlag = (qid: string) =>
@@ -636,6 +642,8 @@ export function Session() {
           </div>
         </div>
       </header>
+
+      {error && <div role="alert" className="mx-auto mt-3 max-w-6xl px-4 text-rose-400">{error}</div>}
 
       {banner && proctored && (
         <div className={clsx("mx-auto mt-3 flex max-w-6xl items-center gap-2 rounded-xl px-4 py-3 text-sm font-medium",

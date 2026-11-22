@@ -648,6 +648,14 @@ export const mediaAssetStore = {
 // Submitted answers — off-mirror, indexed by attempt. Grading reads/writes a
 // single attempt's answers at a time; list views batch via `forAttempts`.
 export const answerStore = {
+  async prepareResponse(attemptId: string, questionId: string, value: unknown): Promise<Answer> {
+    const existing = await this.forAttemptQuestion(attemptId, questionId);
+    if (existing) return { ...existing, value: String(value ?? "") };
+    // Two concurrent first saves share a primary key. Updates to older answers
+    // keep their original IDs so existing grading links remain valid.
+    const id = "answer_" + createHash("sha256").update(JSON.stringify([attemptId, questionId])).digest("hex");
+    return { id, attemptId, questionId, value: String(value ?? ""), correct: null };
+  },
   async upsert(answer: Answer): Promise<void> {
     const tenantId = db.data!.attempts.find((a) => a.id === answer.attemptId)?.tenantId ?? null;
     await be().query(

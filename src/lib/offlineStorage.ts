@@ -32,6 +32,7 @@ export interface StoredAnswer {
   value: string;
   savedAt: number;
   synced: boolean;
+  revision?: string;
 }
 
 export interface StoredSnapshot {
@@ -84,7 +85,7 @@ async function getDb(): Promise<IDBPDatabase | null> {
   if (!dbAvailable) return null;
 
   if (!dbPromise) {
-    dbPromise = openDB(DB_NAME, DB_VERSION, {
+    dbPromise = Promise.resolve().then(() => openDB(DB_NAME, DB_VERSION, {
       upgrade(db) {
         // Answers store - keyed by attemptId:questionId
         if (!db.objectStoreNames.contains(STORES.ANSWERS)) {
@@ -119,7 +120,7 @@ async function getDb(): Promise<IDBPDatabase | null> {
           db.createObjectStore(STORES.META, { keyPath: "attemptId" });
         }
       },
-    }).catch((err) => {
+    })).catch((err) => {
       console.warn("IndexedDB unavailable, falling back to localStorage:", err);
       dbAvailable = false;
       return null;
@@ -152,6 +153,7 @@ export async function saveAnswer(
     questionId,
     value,
     savedAt: Date.now(),
+    revision: generateId(),
     synced: false,
   };
 
@@ -196,22 +198,21 @@ export async function getUnsyncedAnswers(attemptId: string): Promise<StoredAnswe
 /**
  * Mark an answer as synced.
  */
-export async function markAnswerSynced(attemptId: string, questionId: string): Promise<void> {
-  const id = `${attemptId}:${questionId}`;
+export async function markAnswerSynced(sent: StoredAnswer): Promise<void> {
+  const matches = (current: StoredAnswer | undefined): current is StoredAnswer =>
+    !!current && current.revision === sent.revision && current.savedAt === sent.savedAt && current.value === sent.value;
   const db = await getDb();
   if (db) {
-    const answer = await db.get(STORES.ANSWERS, id);
-    if (answer) {
-      answer.synced = true;
-      await db.put(STORES.ANSWERS, answer);
-    }
+    const tx = db.transaction(STORES.ANSWERS, "readwrite");
+    const current = await tx.store.get(sent.id);
+    if (matches(current)) await tx.store.put({ ...current, synced: true });
+    await tx.done;
   } else {
-    const key = `orcalis_answer_${id}`;
+    const key = `orcalis_answer_${sent.id}`;
     try {
-      const answer = JSON.parse(localStorage.getItem(key) || "{}");
-      answer.synced = true;
-      localStorage.setItem(key, JSON.stringify(answer));
-    } catch { /* ignore */ }
+      const current = JSON.parse(localStorage.getItem(key) || "null");
+      if (matches(current)) localStorage.setItem(key, JSON.stringify({ ...current, synced: true }));
+    } catch { /* ignore invalid storage entries */ }
   }
 }
 
@@ -532,7 +533,7 @@ export async function getUnsyncedCount(attemptId: string): Promise<number> {
   // Counted from what is stored now, not read from the saved summary: the summary is only refreshed when something is saved, so
   // after a successful upload it still said "1" and the exam header kept showing "1 pending".
   const db = await getDb();
-  if (!db) return 0;
+  if (!db) return (await getUnsyncedAnswers(attemptId)).length;
   return countUnsynced(db, attemptId);
 }
 
