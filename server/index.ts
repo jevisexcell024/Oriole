@@ -35,7 +35,7 @@ import { notifyAllTenantAdmins, notifyAllSuperAdmins, listNotificationsFor, mark
 import { generateSecret, verifyTotp, verifyTotpStep, otpauthUrl, generateBackupCodes } from "./totp.ts";
 import { tryEvalExpr } from "../shared/expr.ts";
 import { env, assertProductionEnv, BCRYPT_COST } from "./env.ts";
-import { securityHeaders, permissionsPolicy, sameOriginGuard, authLimiter, apiLimiter, twoFaLimiter, superAdminAuthLimiter, loginFailureLimiter, superAdminFailureLimiter, tenantRequestLimiter, assertSafeWebhookUrl, postWebhook, isMaintenanceExempt } from "./security.ts";
+import { securityHeaders, permissionsPolicy, sameOriginGuard, authLimiter, apiLimiter, twoFaLimiter, superAdminTwoFaLimiter, superAdminAuthLimiter, loginFailureLimiter, superAdminFailureLimiter, tenantRequestLimiter, assertSafeWebhookUrl, postWebhook, isMaintenanceExempt } from "./security.ts";
 import { examForStudent } from "./examPublic.ts";
 import { logger, httpLogger } from "./logger.ts";
 import { encryptString, decryptString, encryptionEnabled } from "./crypto.ts";
@@ -768,7 +768,7 @@ app.post("/api/super-admin/auth/login", validate(loginSchema), async (req, res) 
 });
 
 // Step 2 of a 2FA Super Admin login: verify the authenticator code.
-app.post("/api/super-admin/auth/2fa/verify", twoFaLimiter, validate(twoFaCodeSchema), async (req, res) => {
+app.post("/api/super-admin/auth/2fa/verify", superAdminTwoFaLimiter, validate(twoFaCodeSchema), async (req, res) => {
   const sid = pendingSuperAdmin2faId(req);
   if (!sid) return res.status(401).json({ error: "Your sign-in session expired. Please log in again." });
   const superAdmin = db.data!.superAdmins.find((s) => s.id === sid);
@@ -2972,14 +2972,11 @@ app.post("/api/attempts/:id/answer", requireAuth, async (req, res) => {
     if (!v.ok) return res.status(400).json({ error: v.reason });
   }
 
-  let answer = await answerStore.forAttemptQuestion(attempt.id, questionId);
+  // The stored answer with the new value (or a new one whose id is fixed by attempt + question, so two first saves arriving at
+  // once end up as ONE row). It carries the stored answer's "set at" time, which is what the next check compares against.
+  const answer = await answerStore.prepareResponse(attempt.id, questionId, value);
   // A copy of this answer that was set before the stored one (it took the slower route here) must not overwrite it.
-  if (answer && isStaleAnswer(answer.clientSavedAt, clientSavedAt)) return res.json({ ok: true, stale: true });
-  if (answer) {
-    answer.value = String(value ?? "");
-  } else {
-    answer = { id: nanoid(10), attemptId: attempt.id, questionId, value: String(value ?? ""), correct: null };
-  }
+  if (isStaleAnswer(answer.clientSavedAt, clientSavedAt)) return res.json({ ok: true, stale: true });
   const answerStamp = trustedStamp(clientSavedAt);
   if (answerStamp !== undefined) answer.clientSavedAt = answerStamp;
 
@@ -3199,15 +3196,10 @@ app.post("/api/attempts/:id/batch", requireAuth, async (req, res) => {
         }
       }
 
-      let answer = await answerStore.forAttemptQuestion(attempt.id, questionId);
-      if (answer && isStaleAnswer(answer.clientSavedAt, clientSavedAt)) {
+      const answer = await answerStore.prepareResponse(attempt.id, questionId, value);
+      if (isStaleAnswer(answer.clientSavedAt, clientSavedAt)) {
         answerResults.push({ questionId, ok: true }); // an older copy that arrived late: the newer one stays
         continue;
-      }
-      if (answer) {
-        answer.value = String(value ?? "");
-      } else {
-        answer = { id: nanoid(10), attemptId: attempt.id, questionId, value: String(value ?? ""), correct: null };
       }
       const answerStamp = trustedStamp(clientSavedAt);
       if (answerStamp !== undefined) answer.clientSavedAt = answerStamp;
@@ -3591,6 +3583,7 @@ app.get("/api/attempts/:id/result", requireAuth, async (req, res) => {
   const user = currentUser(req)!;
   const attempt = db.data!.attempts.find((a) => a.id === req.params.id && a.candidateId === user.id);
   if (!attempt) return res.status(404).json({ error: "Attempt not found." });
+  if (attempt.status !== "submitted") return res.status(409).json({ error: "Results are available after submission." });
   const exam = db.data!.exams.find((e) => e.id === attempt.examId)!;
   const pendingReview = attempt.gradingStatus === "pending_review";
   // Scheduled release: hold the score from the student until the release time
@@ -6796,16 +6789,14 @@ function dispatchWebhook(tenantId: string | null, event: WebhookEvent, data: Rec
   if (hooks.length === 0) return;
   const body = JSON.stringify({ event, at: now(), data });
   void Promise.all(hooks.map(async (w) => {
-    if (!(await assertSafeWebhookUrl(w.url))) { w.lastStatus = 0; w.lastAt = now(); return; }
     try {
-      // postWebhook connects only to public addresses (checked at the moment of connecting) and never follows a redirect, so a
-      // webhook can't be bounced onto an internal address.
-      w.lastStatus = await postWebhook(
-        w.url,
-        { "Content-Type": "application/json", "x-orcalis-event": event, "x-orcalis-signature": sign(decryptString(w.secret) ?? w.secret, body) },
-        body,
-        8000,
-      );
+      // postWebhook checks the address once, connects to exactly that address, and never follows a redirect (a redirect could
+      // point at an internal address). An unsafe URL comes back as status 0.
+      w.lastStatus = await postWebhook(w.url, {
+        "Content-Type": "application/json",
+        "x-orcalis-event": event,
+        "x-orcalis-signature": sign(decryptString(w.secret) ?? w.secret, body),
+      }, body);
     } catch { w.lastStatus = 0; }
     w.lastAt = now();
   })).then(() => db.upsert("settings", s)).catch(() => { /* best-effort */ });

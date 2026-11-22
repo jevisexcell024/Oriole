@@ -1,10 +1,12 @@
 import helmet from "helmet";
-import rateLimit from "express-rate-limit";
+import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import jwt from "jsonwebtoken";
-import https from "node:https";
 import type { Request, Response, NextFunction } from "express";
 import dns from "node:dns/promises";
 import net from "node:net";
+import https from "node:https";
+import { pending2faUserId } from "./auth.ts";
+import { pendingSuperAdmin2faId } from "./superAdminAuth.ts";
 import { env } from "./env.ts";
 
 /** CSRF defence for the cookie-authenticated API, on top of SameSite=Lax cookies: a state-changing
@@ -118,7 +120,7 @@ export function apiRateKey(cookies: Record<string, string> | undefined, ip: stri
       if (p.sub) return `sa:${p.sid ?? p.sub}`;
     } catch { /* not a real session: counted by IP below */ }
   }
-  return `ip:${ip ?? "unknown"}`;
+  return `ip:${ipKeyGenerator(ip ?? "unknown")}`; // an IPv6 address is counted by its network, so changing the last digits gets no new budget
 }
 
 // Generous global limiter for the rest of the API — stops runaway clients without
@@ -135,6 +137,8 @@ export const apiLimiter = rateLimit({
   legacyHeaders: false,
   validate: false,
   keyGenerator: (req) => {
+    // Only the cookie's signature is checked here (cheap). Looking the user up in full, as the route itself does, would repeat
+    // that work on every single API request.
     const r = req as { cookies?: Record<string, string>; ip?: string };
     return apiRateKey(r.cookies, r.ip);
   },
@@ -151,7 +155,7 @@ export const ipFailureLimiter = (max: number) => rateLimit({
   skipSuccessfulRequests: true, // only responses with an error status count
   message: { error: "Too many failed sign-in attempts from this network. Please wait a few minutes and try again." },
   validate: false,
-  keyGenerator: (req) => `login-fail-ip:${(req as { ip?: string }).ip ?? "unknown"}`,
+  keyGenerator: (req) => `login-fail-ip:${ipKeyGenerator((req as { ip?: string }).ip ?? "unknown")}`,
 });
 export const loginFailureLimiter = ipFailureLimiter(Number(process.env.AUTH_IP_FAILURE_LIMIT ?? 300));
 export const superAdminFailureLimiter = ipFailureLimiter(Number(process.env.SUPER_ADMIN_IP_FAILURE_LIMIT ?? 40));
@@ -187,22 +191,23 @@ export const tenantRequestLimiter = rateLimit({
   keyGenerator: (req) => `tenant-request-ip:${(req as { ip?: string }).ip ?? "unknown"}`,
 });
 
-// Strict limiter for the 2FA code step. TOTP exposes only ~3 valid codes per window
-// and backup codes are bcrypt-checked, so this endpoint must resist online brute
-// force. Keyed by the short-lived pending-2FA cookie (per login attempt), else IP.
-export const twoFaLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: Number(process.env.TWOFA_RATE_LIMIT ?? 10),
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: "Too many attempts. Please wait a few minutes and try again." },
-  validate: false,
-  keyGenerator: (req) => {
-    const r = req as { cookies?: Record<string, string>; ip?: string };
-    const tok = r.cookies?.orcalis_2fa;
-    return tok ? `2fa:${tok.slice(0, 32)}` : `2fa-ip:${r.ip ?? "unknown"}`;
-  },
-});
+// Only verified challenges get an account bucket. Invalid cookies share an IP
+// bucket, and tenant and platform challenges have independent budgets.
+function makeTwoFaLimiter(identity: (req: Request) => string | null) {
+  return rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: Number(process.env.TWOFA_RATE_LIMIT ?? 10),
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: "Too many attempts. Please wait a few minutes and try again." },
+    keyGenerator: (req) => {
+      const id = identity(req);
+      return id ? `account:${id}` : `ip:${ipKeyGenerator(req.ip ?? "unknown")}`;
+    },
+  });
+}
+export const twoFaLimiter = makeTwoFaLimiter(pending2faUserId);
+export const superAdminTwoFaLimiter = makeTwoFaLimiter(pendingSuperAdmin2faId);
 
 // ── Maintenance-mode gate ────────────────────────────────────────────────
 // Pure path check, kept separate from the middleware itself (server/index.ts,
@@ -224,82 +229,79 @@ export function isMaintenanceExempt(path: string): boolean {
 // vector (internal services, cloud metadata at 169.254.169.254, etc.). We require
 // https and reject any host that is — or DNS-resolves to — a private/loopback/
 // link-local/reserved address.
+const nonPublicV4 = new net.BlockList();
+for (const [address, prefix] of [
+  ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8],
+  ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.0.2.0", 24],
+  ["192.88.99.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15],
+  ["198.51.100.0", 24], ["203.0.113.0", 24], ["224.0.0.0", 3],
+] as const) nonPublicV4.addSubnet(address, prefix);
+const globalV6 = new net.BlockList();
+globalV6.addSubnet("2000::", 3, "ipv6");
+const nonPublicV6 = new net.BlockList();
+for (const [address, prefix] of [["2001::", 23], ["2001:db8::", 32], ["2002::", 16], ["3fff::", 20]] as const) {
+  nonPublicV6.addSubnet(address, prefix, "ipv6");
+}
+/** True for anything that is not an ordinary public internet address: private, loopback, link-local (incl. cloud metadata),
+ *  carrier-grade NAT, documentation and benchmarking ranges, multicast/reserved, IPv4-mapped IPv6, 6to4, and every IPv6 address
+ *  outside the global unicast range. */
 export function isPrivateIp(ip: string): boolean {
-  let addr = ip.toLowerCase();
-  const mapped = addr.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/); // IPv4-mapped IPv6
-  if (mapped) addr = mapped[1];
-  if (net.isIPv4(addr)) {
-    const o = addr.split(".").map(Number);
-    return (
-      o[0] === 0 || o[0] === 10 || o[0] === 127 ||
-      (o[0] === 169 && o[1] === 254) ||            // link-local incl. cloud metadata
-      (o[0] === 172 && o[1] >= 16 && o[1] <= 31) ||
-      (o[0] === 192 && o[1] === 168) ||
-      (o[0] === 100 && o[1] >= 64 && o[1] <= 127)  // CGNAT
-    );
-  }
-  return addr === "::1" || addr === "::" || addr.startsWith("fe80") || addr.startsWith("fc") || addr.startsWith("fd");
+  if (net.isIPv4(ip)) return nonPublicV4.check(ip);
+  return !net.isIPv6(ip) || !globalV6.check(ip, "ipv6") || nonPublicV6.check(ip, "ipv6");
 }
 
 /** Synchronous shape check: https only + not a literal private IP / internal name. */
 export function webhookUrlShapeOk(raw: string): boolean {
   let u: URL;
   try { u = new URL(raw); } catch { return false; }
-  if (u.protocol !== "https:") return false;
+  if (u.protocol !== "https:" || u.username || u.password) return false;
   const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
   if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) return false;
   if (net.isIP(host) && isPrivateIp(host)) return false;
   return true;
 }
 
-/** Name lookup used when actually connecting to a webhook: it refuses private/loopback/link-local addresses at the moment of
- *  connecting, using the very answer it then connects to. (Checking earlier and connecting later left a gap in which a DNS name
- *  could be switched to an internal address.) */
-export const safeLookup: net.LookupFunction = (hostname, options, callback) => {
-  dns.lookup(hostname, { all: true, family: options?.family }).then(
-    (addrs) => {
-      if (addrs.length === 0 || addrs.some((a) => isPrivateIp(a.address))) {
-        callback(Object.assign(new Error("Blocked: that address is not public."), { code: "EBLOCKED" }) as NodeJS.ErrnoException, "", 0);
-        return;
-      }
-      if (options?.all) callback(null, addrs);
-      else callback(null, addrs[0].address, addrs[0].family);
-    },
-    (err: NodeJS.ErrnoException) => callback(err, "", 0),
-  );
-};
-
-/** POST a webhook and return the HTTP status. https only; connects only to public addresses (see safeLookup); never follows a
- *  redirect (a redirect could point at an internal address) — a 3xx is simply returned as the status. */
-export function postWebhook(rawUrl: string, headers: Record<string, string>, body: string, timeoutMs = 8000): Promise<number> {
-  return new Promise((resolve, reject) => {
-    let u: URL;
-    try { u = new URL(rawUrl); } catch (e) { reject(e); return; }
-    if (u.protocol !== "https:") { reject(new Error("Webhook URLs must use https.")); return; }
-    const req = https.request({
-      method: "POST",
-      hostname: u.hostname.replace(/^\[|\]$/g, ""),
-      port: u.port || 443,
-      path: u.pathname + u.search,
-      headers: { ...headers, "Content-Length": String(Buffer.byteLength(body)) },
-      lookup: safeLookup,
-      timeout: timeoutMs,
-    }, (res) => { res.resume(); resolve(res.statusCode ?? 0); });
-    req.on("timeout", () => req.destroy(new Error("Webhook timed out.")));
-    req.on("error", reject);
-    req.end(body);
-  });
+async function resolvePublicWebhook(raw: string) {
+  if (!webhookUrlShapeOk(raw)) return null;
+  const url = new URL(raw);
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  const family = net.isIP(host);
+  if (family) return { url, addresses: [{ address: host, family }] };
+  try {
+    const addresses = await dns.lookup(host, { all: true });
+    if (addresses.length && addresses.every((entry) => !isPrivateIp(entry.address))) {
+      return { url, addresses };
+    }
+  } catch { /* DNS failure */ }
+  return null;
 }
 
-/** Full check: shape + DNS resolution to public addresses (mitigates rebinding). */
 export async function assertSafeWebhookUrl(raw: string): Promise<boolean> {
-  if (!webhookUrlShapeOk(raw)) return false;
-  const host = new URL(raw).hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (net.isIP(host)) return true; // literal IP already validated public above
-  try {
-    const addrs = await dns.lookup(host, { all: true });
-    return addrs.length > 0 && addrs.every((a) => !isPrivateIp(a.address));
-  } catch {
-    return false;
-  }
+  return (await resolvePublicWebhook(raw)) !== null;
+}
+
+/** Use the checked IP for the connection and the original host for TLS.
+ * HTTPS requests do not follow redirects. */
+export async function postWebhook(raw: string, headers: Record<string, string>, body: string): Promise<number> {
+  const signal = AbortSignal.timeout(8000);
+  const target = await resolvePublicWebhook(raw);
+  if (!target) return 0;
+  return new Promise((resolve, reject) => {
+    const request = https.request(target.url, {
+      method: "POST",
+      headers: { ...headers, "Content-Length": String(Buffer.byteLength(body)) },
+      signal,
+      agent: false,
+      lookup: (_hostname, options, callback) => {
+        const first = target.addresses[0];
+        if (options.all) callback(null, target.addresses);
+        else callback(null, first.address, first.family);
+      },
+    }, (response) => {
+      resolve(response.statusCode ?? 0);
+      response.destroy();
+    });
+    request.on("error", reject);
+    request.end(body);
+  });
 }

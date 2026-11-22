@@ -112,11 +112,8 @@ export function useBatchedUploader(options: UseBatchedUploaderOptions) {
     onFlushComplete,
   } = options;
 
-  // The callbacks are usually inline functions, new on every render. They're read through a ref so that `flush` stays the same
-  // function: the exam page redraws every second (the countdown), and a `flush` that changed each time restarted the timer
-  // below every second, so the timed upload never fired.
-  const callbacksRef = useRef({ onControlUpdate, onAutoSubmit, onAnswerError, onFlushComplete });
-  callbacksRef.current = { onControlUpdate, onAutoSubmit, onAnswerError, onFlushComplete };
+  const callbacks = useRef({ onControlUpdate, onAutoSubmit, onAnswerError, onFlushComplete });
+  callbacks.current = { onControlUpdate, onAutoSubmit, onAnswerError, onFlushComplete };
 
   const queueRef = useRef<BatchQueue>({
     snapshots: [],
@@ -148,65 +145,54 @@ export function useBatchedUploader(options: UseBatchedUploaderOptions) {
     flushingRef.current = true;
     setPending(true);
 
-    // Build compact payload
-    const payload: Record<string, unknown> = { t: Date.now() };
-
-    if (queue.snapshots.length > 0) {
-      payload.s = queue.snapshots;
-    }
-    if (queue.events.length > 0) {
-      payload.e = queue.events;
-    }
-    if (queue.answers.size > 0) {
-      payload.a = Array.from(queue.answers.values());
-    }
-    if (queue.geofence) {
-      payload.g = queue.geofence;
-    }
+    const snapshots = queue.snapshots.slice();
+    const events = queue.events.slice();
+    const answers = [...queue.answers.values()];
+    const geofence = queue.geofence;
+    const payload = { t: Date.now(), s: snapshots, e: events, a: answers, g: geofence };
 
     const startTime = performance.now();
 
     try {
       const resp = await api.post<BatchResponse>(`/attempts/${attemptId}/batch`, payload);
 
-      // Clear successfully sent items
-      queueRef.current = {
-        snapshots: [],
-        events: [],
-        answers: new Map(),
-        geofence: null,
-      };
+      // Acknowledge only the items included in this request.
+      queue.snapshots.splice(0, snapshots.length);
+      queue.events.splice(0, events.length);
+      for (const answer of answers) {
+        if (queue.answers.get(answer.questionId) === answer) queue.answers.delete(answer.questionId);
+      }
+      if (queue.geofence === geofence) queue.geofence = null;
 
       setLastFlush(Date.now());
 
-      const { onControlUpdate: onControl, onAutoSubmit: onAuto, onAnswerError: onAnswerErr, onFlushComplete: onDone } = callbacksRef.current;
-
+      const { onControlUpdate, onAutoSubmit, onAnswerError, onFlushComplete } = callbacks.current;
       // Handle piggybacked control state
-      if (resp.control && onControl) {
-        onControl(resp.control);
+      if (resp.control && onControlUpdate) {
+        onControlUpdate(resp.control);
       }
 
       // Handle auto-submit trigger
-      if (resp.autoSubmitted && onAuto) {
-        onAuto();
+      if (resp.autoSubmitted && onAutoSubmit) {
+        onAutoSubmit();
       }
 
       // Handle answer-specific errors
-      if (resp.answerResults && onAnswerErr) {
+      if (resp.answerResults && onAnswerError) {
         for (const r of resp.answerResults) {
           if (!r.ok && r.error) {
-            onAnswerErr(r.questionId, r.error);
+            onAnswerError(r.questionId, r.error);
           }
         }
       }
 
       const latency = performance.now() - startTime;
-      onDone?.(true, latency);
+      onFlushComplete?.(true, latency);
 
       return true;
     } catch (err) {
       const latency = performance.now() - startTime;
-      callbacksRef.current.onFlushComplete?.(false, latency);
+      callbacks.current.onFlushComplete?.(false, latency);
       return false;
     } finally {
       flushingRef.current = false;
@@ -217,14 +203,7 @@ export function useBatchedUploader(options: UseBatchedUploaderOptions) {
   /**
    * Force an immediate flush, waiting for completion.
    */
-  const flushNow = useCallback(async (): Promise<boolean> => {
-    // Cancel any pending scheduled flush
-    if (timerRef.current) {
-      clearTimeout(timerRef.current);
-      timerRef.current = undefined;
-    }
-    return flush();
-  }, [flush]);
+  const flushNow = flush;
 
   /**
    * Queue a snapshot for batched upload.
@@ -307,7 +286,9 @@ export function useBatchedUploader(options: UseBatchedUploaderOptions) {
 
     const interval = FLUSH_INTERVALS[tier];
 
+    let stopped = false;
     const scheduleNext = () => {
+      if (stopped) return;
       timerRef.current = window.setTimeout(async () => {
         if (hasPending()) {
           await flush();
@@ -319,6 +300,7 @@ export function useBatchedUploader(options: UseBatchedUploaderOptions) {
     scheduleNext();
 
     return () => {
+      stopped = true;
       if (timerRef.current) {
         clearTimeout(timerRef.current);
       }

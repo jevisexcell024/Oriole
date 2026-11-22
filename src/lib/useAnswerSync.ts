@@ -51,10 +51,10 @@ export function useAnswerSync(attemptId: string | undefined) {
     for (const [qid, entry] of [...pending.current]) {
       try {
         await api.post(`/attempts/${attemptId}/answer`, { questionId: qid, value: entry.value, clientSavedAt: entry.at });
-        if (pending.current.get(qid)?.value === entry.value) pending.current.delete(qid);
+        if (pending.current.get(qid) === entry) pending.current.delete(qid);
       } catch (e) {
         if (e instanceof Error && /time is up|closed/i.test(e.message)) {
-          pending.current.clear(); persist(); inFlight.current = false;
+          persist(); inFlight.current = false;
           onClosedRef.current?.();
           return;
         }

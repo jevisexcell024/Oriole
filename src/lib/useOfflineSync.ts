@@ -154,15 +154,10 @@ export function useOfflineSync(options: UseOfflineSyncOptions) {
             value: answer.value,
             clientSavedAt: answer.savedAt,
           });
-          await markAnswerSynced(attemptId, answer.questionId, answer.savedAt);
-        } catch (err) {
-          // Check if exam is closed - if so, try late sync
-          if (err instanceof Error && /time is up|closed/i.test(err.message)) {
-            // Exam closed - answers may have been accepted via late sync
-            await markAnswerSynced(attemptId, answer.questionId, answer.savedAt);
-          } else {
-            allSynced = false;
-          }
+          await markAnswerSynced(answer); // only if it is still the copy that was sent
+        } catch {
+          // Includes "the exam has closed": that answer was NOT accepted, so it stays unsynced rather than being marked as sent.
+          allSynced = false;
         }
       }
 
@@ -263,12 +258,12 @@ export function useOfflineSync(options: UseOfflineSyncOptions) {
    */
   const syncNow = useCallback(async (): Promise<boolean> => {
     for (let i = 0; i < 3; i++) {
-      if (await sync()) return true;
+      if (await sync() && (await getUnsyncedAnswers(attemptId)).length === 0) return true;
       if (!navigator.onLine) break;
       await new Promise((r) => setTimeout(r, 500));
     }
     return false;
-  }, [sync]);
+  }, [attemptId, sync]);
 
   /**
    * Queue an answer for sync.

@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import jwt from "jsonwebtoken";
 import fs from "node:fs";
-import { apiRateKey, isPrivateIp, safeLookup, postWebhook, SCRIPT_CDN_HOSTS } from "../server/security.ts";
+import { apiRateKey, isPrivateIp, postWebhook, SCRIPT_CDN_HOSTS } from "../server/security.ts";
 import { env } from "../server/env.ts";
 import { examForStudent } from "../server/examPublic.ts";
 import type { Exam } from "../shared/types.ts";
@@ -41,27 +41,10 @@ describe("webhook safety (server/security.ts)", () => {
     }
   });
 
-  it("refuses to connect to a name that resolves to an internal address, at the moment of connecting", async () => {
-    const result = await new Promise<{ err: NodeJS.ErrnoException | null }>((resolve) => {
-      safeLookup("localhost", {}, (err) => resolve({ err }));
-    });
-    expect(result.err).not.toBeNull();
-  });
-
-  it("lets a public address through, in the one-address and the all-addresses form", async () => {
-    const one = await new Promise<{ err: unknown; address: unknown }>((resolve) => safeLookup("93.184.216.34", {}, (err, address) => resolve({ err, address })));
-    expect(one.err).toBeNull();
-    expect(one.address).toBe("93.184.216.34");
-    const all = await new Promise<{ err: unknown; address: unknown }>((resolve) => safeLookup("93.184.216.34", { all: true }, (err, address) => resolve({ err, address })));
-    expect(all.err).toBeNull();
-    expect(Array.isArray(all.address)).toBe(true);
-  });
-
-  it("only sends to https addresses", async () => {
-    await expect(postWebhook("http://example.com/hook", {}, "{}")).rejects.toThrow(/https/i);
-    await expect(postWebhook("not a url", {}, "{}")).rejects.toBeTruthy();
-    // an internal address is refused before anything is sent
-    await expect(postWebhook("https://localhost:9/hook", {}, "{}", 2000)).rejects.toBeTruthy();
+  it("sends nothing, and reports status 0, for a URL that is not https, has a login in it, or points at an internal address", async () => {
+    for (const url of ["http://example.com/hook", "not a url", "https://localhost:9/hook", "https://127.0.0.1/hook", "https://169.254.169.254/latest", "https://user:pw@example.com/hook"]) {
+      expect(await postWebhook(url, {}, "{}"), url).toBe(0);
+    }
   });
 });
 

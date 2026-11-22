@@ -211,6 +211,18 @@ describe("answerStore (off-mirror, indexed by attempt)", () => {
     expect((await answerStore.forAttemptQuestion("att9", "q2"))?.id).toBe("an2");
   });
 
+  it("stores one row when two first saves for the same question overlap", async () => {
+    const [first, second] = await Promise.all([
+      answerStore.prepareResponse("concurrent", "q1", "A"),
+      answerStore.prepareResponse("concurrent", "q1", "B"),
+    ]);
+    await Promise.all([answerStore.upsert(first), answerStore.upsert(second)]);
+    const answers = await answerStore.forAttempt("concurrent");
+    expect(answers).toHaveLength(1);
+    expect(await answerStore.prepareResponse("concurrent", "q1", "C")).toMatchObject({ id: answers[0].id, value: "C" });
+    expect(await answerStore.prepareResponse("att9", "q2", "C")).toMatchObject({ id: "an2", value: "C" });
+  });
+
   it("batches answers for many attempts", async () => {
     await answerStore.upsert(mk("an3", "att10", "q1", "C"));
     const map = await answerStore.forAttempts(["att9", "att10"]);
