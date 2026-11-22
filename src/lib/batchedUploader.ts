@@ -112,6 +112,12 @@ export function useBatchedUploader(options: UseBatchedUploaderOptions) {
     onFlushComplete,
   } = options;
 
+  // The callbacks are usually inline functions, new on every render. They're read through a ref so that `flush` stays the same
+  // function: the exam page redraws every second (the countdown), and a `flush` that changed each time restarted the timer
+  // below every second, so the timed upload never fired.
+  const callbacksRef = useRef({ onControlUpdate, onAutoSubmit, onAnswerError, onFlushComplete });
+  callbacksRef.current = { onControlUpdate, onAutoSubmit, onAnswerError, onFlushComplete };
+
   const queueRef = useRef<BatchQueue>({
     snapshots: [],
     events: [],
@@ -173,38 +179,40 @@ export function useBatchedUploader(options: UseBatchedUploaderOptions) {
 
       setLastFlush(Date.now());
 
+      const { onControlUpdate: onControl, onAutoSubmit: onAuto, onAnswerError: onAnswerErr, onFlushComplete: onDone } = callbacksRef.current;
+
       // Handle piggybacked control state
-      if (resp.control && onControlUpdate) {
-        onControlUpdate(resp.control);
+      if (resp.control && onControl) {
+        onControl(resp.control);
       }
 
       // Handle auto-submit trigger
-      if (resp.autoSubmitted && onAutoSubmit) {
-        onAutoSubmit();
+      if (resp.autoSubmitted && onAuto) {
+        onAuto();
       }
 
       // Handle answer-specific errors
-      if (resp.answerResults && onAnswerError) {
+      if (resp.answerResults && onAnswerErr) {
         for (const r of resp.answerResults) {
           if (!r.ok && r.error) {
-            onAnswerError(r.questionId, r.error);
+            onAnswerErr(r.questionId, r.error);
           }
         }
       }
 
       const latency = performance.now() - startTime;
-      onFlushComplete?.(true, latency);
+      onDone?.(true, latency);
 
       return true;
     } catch (err) {
       const latency = performance.now() - startTime;
-      onFlushComplete?.(false, latency);
+      callbacksRef.current.onFlushComplete?.(false, latency);
       return false;
     } finally {
       flushingRef.current = false;
       setPending(false);
     }
-  }, [attemptId, onControlUpdate, onAutoSubmit, onAnswerError, onFlushComplete]);
+  }, [attemptId]);
 
   /**
    * Force an immediate flush, waiting for completion.

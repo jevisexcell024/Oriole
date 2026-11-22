@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { placeStudentsInClasses, addStudentToClass, classKey } from "../server/autoClass.ts";
+import { placeStudentsInClasses, addStudentToClass, removeFromClassNamed, classKey } from "../server/autoClass.ts";
 import type { ClassGroup, Registration } from "../shared/types.ts";
 
 const AT = "2026-11-20T10:00:00Z";
@@ -79,6 +79,21 @@ describe("putting students into the class on their profile", () => {
     const regs: Registration[] = [];
     expect(addStudentToClass(c, "s1", regs, "T1", AT)).toEqual([]);
     expect(regs).toHaveLength(0);
+  });
+
+  it("takes a student out of the class of the old name only, and only in their own school", () => {
+    const a = cls({ id: "a", name: "JHS 1A", memberIds: ["s1", "s2"] });
+    const sameNameOtherSchool = cls({ id: "x", tenantId: "T2", name: "JHS 1A", memberIds: ["s1"] });
+    const b = cls({ id: "b", name: "JHS 1B", memberIds: ["s1"] });
+    const classes = [a, sameNameOtherSchool, b];
+    expect(removeFromClassNamed(classes, "T1", " jhs  1a ", "s1")).toBe(a);
+    expect(a.memberIds).toEqual(["s2"]);
+    expect(sameNameOtherSchool.memberIds).toEqual(["s1"]);
+    expect(b.memberIds).toEqual(["s1"]);
+    expect(removeFromClassNamed(classes, "T1", "JHS 1A", "s1")).toBeNull(); // no longer a member
+    expect(removeFromClassNamed(classes, "T1", "", "s1")).toBeNull();
+    expect(removeFromClassNamed(classes, "T1", undefined, "s1")).toBeNull();
+    expect(removeFromClassNamed(classes, "T1", "Nonexistent", "s1")).toBeNull();
   });
 
   it("classKey ignores case and extra spaces", () => {

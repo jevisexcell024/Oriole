@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api";
+import { answerStamp, seedAnswerStamp } from "@/lib/answerStamp";
 
 export type SaveState = "saved" | "saving" | "error" | "offline";
 
@@ -82,8 +83,8 @@ export function useAnswerSync(attemptId: string | undefined) {
     }
   }, [attemptId, persist]);
 
-  const setAnswer = useCallback((qid: string, value: string) => {
-    pending.current.set(qid, { value, at: Date.now() });
+  const setAnswer = useCallback((qid: string, value: string, at: number = answerStamp()) => {
+    pending.current.set(qid, { value, at });
     persist();
     if (!navigator.onLine) {
       setState("offline");
@@ -110,7 +111,7 @@ export function useAnswerSync(attemptId: string | undefined) {
       const raw = localStorage.getItem(key);
       if (!raw) return {};
       const entries = JSON.parse(raw) as [string, { value: string; at: number }][];
-      entries.forEach(([k, v]) => pending.current.set(k, v));
+      entries.forEach(([k, v]) => { pending.current.set(k, v); seedAnswerStamp(v.at); });
       if (pending.current.size) { setState("saving"); setTimeout(() => { void flush(); }, 300); }
       return Object.fromEntries(entries.map(([k, v]) => [k, v.value]));
     } catch { return {}; }

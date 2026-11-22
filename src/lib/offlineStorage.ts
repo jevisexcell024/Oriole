@@ -144,14 +144,15 @@ function generateId(): string {
 export async function saveAnswer(
   attemptId: string,
   questionId: string,
-  value: string
+  value: string,
+  savedAt: number = Date.now()
 ): Promise<void> {
   const answer: StoredAnswer = {
     id: `${attemptId}:${questionId}`,
     attemptId,
     questionId,
     value,
-    savedAt: Date.now(),
+    savedAt,
     synced: false,
   };
 
@@ -194,14 +195,15 @@ export async function getUnsyncedAnswers(attemptId: string): Promise<StoredAnswe
 }
 
 /**
- * Mark an answer as synced.
+ * Mark an answer as synced. Pass the `savedAt` of the copy that was actually sent: if the student has changed the answer since,
+ * the stored one is newer than what went up, so it is left unsynced and goes up on the next round.
  */
-export async function markAnswerSynced(attemptId: string, questionId: string): Promise<void> {
+export async function markAnswerSynced(attemptId: string, questionId: string, sentSavedAt?: number): Promise<void> {
   const id = `${attemptId}:${questionId}`;
   const db = await getDb();
   if (db) {
     const answer = await db.get(STORES.ANSWERS, id);
-    if (answer) {
+    if (answer && (sentSavedAt === undefined || answer.savedAt === sentSavedAt)) {
       answer.synced = true;
       await db.put(STORES.ANSWERS, answer);
     }
@@ -209,6 +211,7 @@ export async function markAnswerSynced(attemptId: string, questionId: string): P
     const key = `orcalis_answer_${id}`;
     try {
       const answer = JSON.parse(localStorage.getItem(key) || "{}");
+      if (sentSavedAt !== undefined && answer.savedAt !== sentSavedAt) return;
       answer.synced = true;
       localStorage.setItem(key, JSON.stringify(answer));
     } catch { /* ignore */ }

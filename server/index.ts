@@ -15,7 +15,10 @@ import { sendMail, mailerStatus, verifySmtp, buildHtml, ctaButton, esc } from ".
 import { microsoftConfig, beginMicrosoftSignIn, readSignInTxn, clearSignInTxn, exchangeMicrosoftCode, verifyMicrosoftIdToken, emailInDomains, pickSsoSchool } from "./sso.ts";
 import { renderEmailTemplate, EMAIL_TEMPLATE_DEFS } from "./emailTemplates.ts";
 import { buildExamsOverview } from "./examsOverview.ts";
-import { placeStudentsInClasses, addStudentToClass } from "./autoClass.ts";
+import { placeStudentsInClasses, addStudentToClass, removeFromClassNamed, classKey } from "./autoClass.ts";
+import { isStaleAnswer, trustedStamp } from "./answerOrder.ts";
+import { parseCsvRows } from "../shared/csv.ts";
+import { inStartGrace, isStartGraceType, START_GRACE_NOTE } from "../shared/startGrace.ts";
 import { sendSms, smsEnabled, smsStatus, recentSms } from "./sms.ts";
 import {
   clearSession, currentUser, issueSession, requireAuth, requireRole, requireRoles, toSafeUser,
@@ -2967,11 +2970,15 @@ app.post("/api/attempts/:id/answer", requireAuth, async (req, res) => {
   }
 
   let answer = await answerStore.forAttemptQuestion(attempt.id, questionId);
+  // A copy of this answer that was set before the stored one (it took the slower route here) must not overwrite it.
+  if (answer && isStaleAnswer(answer.clientSavedAt, clientSavedAt)) return res.json({ ok: true, stale: true });
   if (answer) {
     answer.value = String(value ?? "");
   } else {
     answer = { id: nanoid(10), attemptId: attempt.id, questionId, value: String(value ?? ""), correct: null };
   }
+  const answerStamp = trustedStamp(clientSavedAt);
+  if (answerStamp !== undefined) answer.clientSavedAt = answerStamp;
 
   if (lateSync) {
     // Re-grade just this one answer and refresh the attempt's aggregate score
@@ -3018,14 +3025,15 @@ app.post("/api/attempts/:id/proctor-event", requireAuth, async (req, res) => {
     return res.status(400).json({ error: "Unknown event type." });
   }
   const onBreak = inEventGrace(attempt);
+  const starting = !onBreak && inExamStartGrace(attempt, type);
   const safeSeverity: ProctorEvent["severity"] =
-    onBreak ? "info" : severity === "warning" || severity === "high" ? severity : "info";
+    onBreak || starting ? "info" : severity === "warning" || severity === "high" ? severity : "info";
   const event: ProctorEvent = {
     id: nanoid(10),
     attemptId: attempt.id,
     type,
     severity: safeSeverity,
-    message: (onBreak ? "[during a rest break / just after] " : "") + String(message ?? "").slice(0, 500),
+    message: (onBreak ? "[during a rest break / just after] " : starting && !String(message ?? "").startsWith(START_GRACE_NOTE) ? START_GRACE_NOTE : "") + String(message ?? "").slice(0, 500),
     at: now(),
   };
   await proctorStore.add(event);
@@ -3125,14 +3133,15 @@ app.post("/api/attempts/:id/batch", requireAuth, async (req, res) => {
     for (const evt of events) {
       const { type, severity, message } = evt ?? {};
       if (!(PROCTOR_EVENT_TYPES as readonly string[]).includes(type)) continue;
+      const starting = !onBreak && inExamStartGrace(attempt, type);
       const safeSeverity: ProctorEvent["severity"] =
-        onBreak ? "info" : severity === "warning" || severity === "high" ? severity : "info";
+        onBreak || starting ? "info" : severity === "warning" || severity === "high" ? severity : "info";
       const event: ProctorEvent = {
         id: nanoid(10),
         attemptId: attempt.id,
         type,
         severity: safeSeverity,
-        message: (onBreak ? "[during a rest break / just after] " : "") + String(message ?? "").slice(0, 500),
+        message: (onBreak ? "[during a rest break / just after] " : starting && !String(message ?? "").startsWith(START_GRACE_NOTE) ? START_GRACE_NOTE : "") + String(message ?? "").slice(0, 500),
         at: now(),
       };
       await proctorStore.add(event);
@@ -3188,11 +3197,17 @@ app.post("/api/attempts/:id/batch", requireAuth, async (req, res) => {
       }
 
       let answer = await answerStore.forAttemptQuestion(attempt.id, questionId);
+      if (answer && isStaleAnswer(answer.clientSavedAt, clientSavedAt)) {
+        answerResults.push({ questionId, ok: true }); // an older copy that arrived late: the newer one stays
+        continue;
+      }
       if (answer) {
         answer.value = String(value ?? "");
       } else {
         answer = { id: nanoid(10), attemptId: attempt.id, questionId, value: String(value ?? ""), correct: null };
       }
+      const answerStamp = trustedStamp(clientSavedAt);
+      if (answerStamp !== undefined) answer.clientSavedAt = answerStamp;
 
       if (lateSync) {
         const r = gradeOne(paramComputed(question, attempt), answer.value, {
@@ -3421,6 +3436,13 @@ function issueCertificate(attempt: Attempt): Certificate | null {
  *  Integrity events in that window are recorded for the record but never counted against the student. */
 function inEventGrace(a: Attempt): boolean {
   return !!a.paused || (!!a.eventGraceUntil && Date.now() < new Date(a.eventGraceUntil).getTime());
+}
+
+/** The exam has only just opened and this is one of the flags a computer can raise by itself while settling (focus taken by a
+ *  pop-up or the camera prompt, the switch into fullscreen, a second display not yet noticed). It is recorded as information only
+ *  (see shared/startGrace.ts). Also protects browsers still running an older copy of the exam page. */
+function inExamStartGrace(a: Attempt, type: unknown): boolean {
+  return isStartGraceType(type) && inStartGrace(Date.now() - new Date(a.startedAt).getTime());
 }
 
 /**
@@ -3852,8 +3874,8 @@ app.post("/api/admin/candidates/bulk", requirePermission("students.manage"), asy
   type Row = { name?: string; email?: string; studentRef?: string; studentClass?: string; gender?: string; age?: unknown; phone?: string };
   let rows: Row[] = Array.isArray(req.body?.rows) ? req.body.rows : [];
   if (typeof req.body?.csv === "string") {
-    rows = req.body.csv.split(/\r?\n/).map((l: string) => l.trim()).filter(Boolean).map((line: string) => {
-      const [name, email, studentRef] = line.split(",").map((s) => s?.trim());
+    rows = parseCsvRows(req.body.csv).map((cells) => {
+      const [name, email, studentRef] = cells.map((s) => s.trim());
       return { name, email, studentRef };
     });
   }
@@ -5824,6 +5846,7 @@ app.patch("/api/admin/students/:id", requirePermission("students.manage"), async
   }
   if (typeof b.gender === "string") u.gender = b.gender;
   if ("age" in b) u.age = b.age === null || b.age === "" ? undefined : Number(b.age);
+  const previousClass = u.studentClass;
   if (typeof b.studentClass === "string") u.studentClass = b.studentClass.trim();
   if (typeof b.phone === "string") u.phone = b.phone.trim() ? encryptString(b.phone.trim()) : undefined;
   if ("departmentId" in b) {
@@ -5833,7 +5856,15 @@ app.patch("/api/admin/students/:id", requirePermission("students.manage"), async
     u.programId = b.programId && db.data!.programs.some((p) => p.id === b.programId && p.tenantId === u.tenantId) ? b.programId : null;
   }
   await db.upsert("users", u);
-  if (typeof b.studentClass === "string") await autoPlaceInClasses(u.tenantId, [u]); // a new class name: made if needed, and they join it
+  if (typeof b.studentClass === "string") {
+    // Their class on the profile changed: they leave the class of the old name (exam sign-ups stay) and join the new one,
+    // which is made if the school has none by that name.
+    if (classKey(previousClass ?? "") !== classKey(u.studentClass ?? "")) {
+      const left = removeFromClassNamed(db.data!.classes, u.tenantId, previousClass, u.id);
+      if (left) await db.upsert("classes", left);
+    }
+    await autoPlaceInClasses(u.tenantId, [u]);
+  }
   await recordAudit(req, "student.updated", `${u.name} <${u.email}>`);
   res.json({ ok: true });
 });
@@ -7024,8 +7055,9 @@ app.post("/api/admin/sso-roster/upload", requirePermission("system.settings"), a
   if (!csv || typeof csv !== "string") return res.status(400).json({ error: "CSV data is required." });
 
   // Parse CSV with headers: StudentID, First Name, Middle Name, Last Name, Gender, Class, Email
-  const lines = csv.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  if (lines.length < 2) return res.status(400).json({ error: "CSV must have a header row and at least one data row." });
+  // (quoted cells may contain commas, e.g. "Mensah, Kofi", and a leading byte-order mark from Excel is ignored)
+  const table = parseCsvRows(csv).map((r) => r.map((c) => c.trim()));
+  if (table.length < 2) return res.status(400).json({ error: "CSV must have a header row and at least one data row." });
 
   const roster: SsoRosterEntry[] = [];
   const errors: string[] = [];
@@ -7033,7 +7065,7 @@ app.post("/api/admin/sso-roster/upload", requirePermission("system.settings"), a
   const seenEmails = new Set<string>();
 
   // Parse header row to find column indices
-  const headers = lines[0].split(",").map((h) => h.trim().toLowerCase().replace(/"/g, ""));
+  const headers = table[0].map((h) => h.toLowerCase());
   const colIndex = {
     email: headers.findIndex((h) => h === "email" || h === "mail" || h === "e-mail"),
     studentId: headers.findIndex((h) => h === "studentid" || h === "student_id" || h === "student id" || h === "id"),
@@ -7048,8 +7080,8 @@ app.post("/api/admin/sso-roster/upload", requirePermission("system.settings"), a
     return res.status(400).json({ error: "CSV must have an 'Email' column." });
   }
 
-  for (let i = 1; i < lines.length; i++) {
-    const cols = lines[i].split(",").map((c) => c.trim().replace(/"/g, ""));
+  for (let i = 1; i < table.length; i++) {
+    const cols = table[i];
     const email = (cols[colIndex.email] ?? "").toLowerCase().trim();
     if (!email) continue;
 
@@ -8739,23 +8771,14 @@ app.post("/api/admin/classes/:id/import", requirePermission("students.manage"), 
     .filter((id) => !newMemberSet.has(id))
     .map((id) => { const u = db.data!.users.find((x) => x.id === id); return { id, name: u?.name ?? "Unknown", email: u?.email ?? "" }; });
 
-  let enrolled = 0;
-  for (const id of toAdd) {
-    cls.memberIds.push(id);
-    for (const assignment of cls.assignments) {
-      const alreadyReg = db.data!.registrations.some((r) => r.examId === assignment.examId && r.candidateId === id);
-      if (!alreadyReg) {
-        db.data!.registrations.push({
-          id: nanoid(10), tenantId: tenantId ?? undefined, examId: assignment.examId, candidateId: id,
-          status: "registered", approval: "confirmed",
-          scheduledStart: assignment.scheduledStart, systemCheckPassed: false, createdAt: now(),
-        });
-        enrolled++;
-      }
-    }
-  }
+  // Each new member joins and is signed up for the exams the class already has (saved and announced, same as adding by hand).
+  const newRegs: Registration[] = [];
+  for (const id of toAdd) newRegs.push(...addStudentToClass(cls, id, db.data!.registrations, tenantId ?? undefined, now()));
+  const enrolled = newRegs.length;
   cls.memberIds = cls.memberIds.filter((id) => newMemberSet.has(id));
   await db.upsert("classes", cls);
+  for (const r of newRegs) await db.upsert("registrations", r);
+  void notifyRegisteredMany(newRegs);
 
   const addedExisting = toAdd.length - created.length;
   if (created.length || addedExisting || removed.length) {

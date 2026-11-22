@@ -804,6 +804,9 @@ export interface Answer {
   feedback?: string | null;
   /** Per-criterion points for rubric-graded answers (criterionId → points). */
   rubricScores?: Record<string, number>;
+  /** When the student set this answer, on their own device (ms). Used so an older copy that arrives late can't overwrite a
+   *  newer one (see server/answerOrder.ts). */
+  clientSavedAt?: number;
 }
 
 /** The complete set of proctoring event types the client may report. Used both as

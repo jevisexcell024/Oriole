@@ -27,6 +27,17 @@ export function addStudentToClass(cls: ClassGroup, studentId: string, registrati
   return created;
 }
 
+/** Takes the student out of the class of that name in their school (used when their class on the profile is changed or cleared).
+ *  Their exam sign-ups are left alone. Returns the class if it changed, otherwise null. */
+export function removeFromClassNamed(classes: ClassGroup[], tenantId: string | undefined, name: string | undefined, studentId: string): ClassGroup | null {
+  const key = classKey(name ?? "");
+  if (!key) return null;
+  const cls = classes.find((c) => c.tenantId === tenantId && classKey(c.name) === key);
+  if (!cls || !cls.memberIds.includes(studentId)) return null;
+  cls.memberIds = cls.memberIds.filter((id) => id !== studentId);
+  return cls;
+}
+
 export interface AutoClassResult {
   /** Classes that did not exist and were made. */
   createdClasses: ClassGroup[];

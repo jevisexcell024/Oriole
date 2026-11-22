@@ -2,6 +2,8 @@
 // Excel (SheetJS) and Word (mammoth) parsers are lazy-loaded so they stay out of
 // the main bundle until someone actually imports a spreadsheet or document.
 
+import { parseCsvRows } from "@shared/csv";
+
 /** Accept string for the file inputs (CSV, Excel, Word). */
 export const IMPORT_ACCEPT =
   ".csv,text/csv,.xlsx,.xls,.docx," +
@@ -11,20 +13,7 @@ export const IMPORT_ACCEPT =
 
 /** Robust CSV/TSV parser -> array of objects keyed by the lower-cased header row. */
 export function parseCsv(text: string): Record<string, string>[] {
-  const rows: string[][] = [];
-  let cur: string[] = [], field = "", inQ = false;
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (inQ) {
-      if (c === '"') { if (text[i + 1] === '"') { field += '"'; i++; } else inQ = false; }
-      else field += c;
-    } else if (c === '"') inQ = true;
-    else if (c === ",") { cur.push(field); field = ""; }
-    else if (c === "\n" || c === "\r") { if (c === "\r" && text[i + 1] === "\n") i++; cur.push(field); rows.push(cur); cur = []; field = ""; }
-    else field += c;
-  }
-  if (field.length || cur.length) { cur.push(field); rows.push(cur); }
-  return rowsToObjects(rows);
+  return rowsToObjects(parseCsvRows(text));
 }
 
 /** Turn a 2D grid (first non-empty row = headers) into header-keyed objects. */
@@ -78,13 +67,13 @@ export interface ImportRow { name?: string; email?: string; studentClass?: strin
 
 /** Header-aware CSV → student rows. Falls back to name,email,class column order if no header. */
 export function parseStudentCsv(text: string): ImportRow[] {
-  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  // Quoted cells can hold commas ("Mensah, Kofi"), so the file is read properly rather than split on every comma.
+  const lines = parseCsvRows(text).map((r) => r.map((s) => s.trim()));
   if (!lines.length) return [];
-  const split = (l: string) => l.split(",").map((s) => s.trim().replace(/^"|"$/g, ""));
-  const first = split(lines[0]).map((h) => h.toLowerCase());
+  const first = lines[0].map((h) => h.toLowerCase());
   const hasHeader = first.includes("email") || first.includes("name");
   const headers = hasHeader ? first : ["name", "email", "class"];
-  const body = (hasHeader ? lines.slice(1) : lines).map(split);
+  const body = hasHeader ? lines.slice(1) : lines;
   const at = (...names: string[]) => headers.findIndex((h) => names.includes(h));
   const iN = at("name", "full name", "fullname"), iE = at("email", "e-mail"), iC = at("class", "studentclass", "student class", "cohort"), iG = at("gender", "sex"), iA = at("age"), iP = at("phone", "mobile", "tel");
   return body.map((c) => ({

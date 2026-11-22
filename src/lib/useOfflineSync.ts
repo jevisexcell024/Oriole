@@ -7,6 +7,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
+import { answerStamp, seedAnswerStamp } from "./answerStamp";
 import {
   saveAnswer,
   saveSnapshot,
@@ -153,12 +154,12 @@ export function useOfflineSync(options: UseOfflineSyncOptions) {
             value: answer.value,
             clientSavedAt: answer.savedAt,
           });
-          await markAnswerSynced(attemptId, answer.questionId);
+          await markAnswerSynced(attemptId, answer.questionId, answer.savedAt);
         } catch (err) {
           // Check if exam is closed - if so, try late sync
           if (err instanceof Error && /time is up|closed/i.test(err.message)) {
             // Exam closed - answers may have been accepted via late sync
-            await markAnswerSynced(attemptId, answer.questionId);
+            await markAnswerSynced(attemptId, answer.questionId, answer.savedAt);
           } else {
             allSynced = false;
           }
@@ -273,9 +274,9 @@ export function useOfflineSync(options: UseOfflineSyncOptions) {
    * Queue an answer for sync.
    */
   const queueAnswer = useCallback(
-    async (questionId: string, value: string) => {
+    async (questionId: string, value: string, at: number = answerStamp()) => {
       if (!attemptId) return;
-      await saveAnswer(attemptId, questionId, value);
+      await saveAnswer(attemptId, questionId, value, at);
       dirtyRef.current = true; // if a sync is running right now, it sends this one when it ends
       await updateUnsyncedCount();
 
@@ -334,6 +335,7 @@ export function useOfflineSync(options: UseOfflineSyncOptions) {
 
     for (const answer of answers) {
       recovered[answer.questionId] = answer.value;
+      seedAnswerStamp(answer.savedAt);
     }
 
     if (Object.keys(recovered).length > 0) {

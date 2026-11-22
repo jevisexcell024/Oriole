@@ -167,6 +167,13 @@ export function Checkin() {
     if (!data) return;
     setStarting(true);
     setError(null);
+    // Fullscreen has to be asked for straight away, inside this click: browsers only allow it for a few seconds after a click, and
+    // the two requests below can take longer than that on a slow connection or a new computer. Asked afterwards, it was refused
+    // and the exam opened outside fullscreen (with a "you left fullscreen" screen the student hadn't earned).
+    const wantFullscreen = proctored && (ld?.fullscreen ?? true);
+    const fullscreenAsked: Promise<unknown> = wantFullscreen
+      ? Promise.resolve(document.documentElement.requestFullscreen?.()).catch(() => { /* user can decline */ })
+      : Promise.resolve();
     try {
       await api.post(`/registrations/${data.registration.id}/checkin`, {
         studentRef: studentRef.trim(),
@@ -179,11 +186,11 @@ export function Checkin() {
       const { attempt } = await api.post<{ attempt: Attempt; questions: PublicQuestion[] }>("/attempts", {
         registrationId: data.registration.id,
       });
-      if (proctored && (ld?.fullscreen ?? true)) {
-        try { await document.documentElement.requestFullscreen(); } catch { /* user can decline */ }
-      }
+      await fullscreenAsked;
       navigate(`/attempts/${attempt.id}/session`, { replace: true });
     } catch (e) {
+      // Starting failed: leave fullscreen so the error and the check-in page are visible.
+      if (document.fullscreenElement) await document.exitFullscreen().catch(() => {});
       setError(e instanceof Error ? e.message : "Could not start the exam.");
       setStarting(false);
     }

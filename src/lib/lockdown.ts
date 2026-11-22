@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ProctorEventType, Severity } from "@shared/types";
+import { inStartGrace, START_GRACE_NOTE } from "@shared/startGrace";
 
 export interface LockdownEvent {
   type: ProctorEventType;
@@ -30,10 +31,13 @@ export function useExamLockdown({
   active,
   onEvent,
   rules,
+  holdFlags,
 }: {
   active: boolean;
   onEvent?: (e: LockdownEvent) => void;
   rules?: LockdownRules;
+  /** True while the browser's camera prompt is still open: it takes focus, so the start-up window stays open a little longer. */
+  holdFlags?: boolean;
 }) {
   const r = {
     fullscreen: rules?.fullscreen ?? true,
@@ -53,6 +57,13 @@ export function useExamLockdown({
   const onEventRef = useRef(onEvent);
   onEventRef.current = onEvent;
   const emit = useCallback((e: LockdownEvent) => onEventRef.current?.(e), []);
+  // The first moments after the exam page opens (see shared/startGrace.ts): focus changes, the switch into fullscreen and the
+  // like are recorded but don't count against the student while the computer is still settling.
+  const activeSinceRef = useRef(Date.now());
+  const holdRef = useRef(!!holdFlags);
+  holdRef.current = !!holdFlags;
+  const settling = () => inStartGrace(Date.now() - activeSinceRef.current, holdRef.current);
+  const startNote = (message: string) => START_GRACE_NOTE + message;
   // Switching away fires both `visibilitychange` and window `blur` near-simultaneously;
   // debounce those into a single flag, but keep re-flagging on every heartbeat tick for
   // as long as the candidate stays away — otherwise a single long absence (minutes) would
@@ -70,6 +81,8 @@ export function useExamLockdown({
 
   useEffect(() => {
     if (!active) return;
+    activeSinceRef.current = Date.now();
+    let awayNoted = false; // the start-up window records a focus loss once as information, not on every heartbeat
 
     const onCopy = (e: ClipboardEvent) => {
       if (!rulesRef.current.blockCopyPaste) return;
@@ -127,6 +140,12 @@ export function useExamLockdown({
     // catches alt-tab and desktop switches where the tab stays "visible".
     const flagAway = (message: string) => {
       if (!rulesRef.current.tabSwitchDetection) return;
+      if (settling()) {
+        // Still settling in: don't blank the exam or count it. If the student really is away once the window is over, the next
+        // heartbeat flags it as usual.
+        if (!awayNoted) { awayNoted = true; emit({ type: "tab_blur", severity: "info", message: startNote(message) }); }
+        return;
+      }
       setObscured(true);
       const t = Date.now();
       if (awayFlaggedRef.current && t - lastAwayFlagAtRef.current < REFLAG_INTERVAL_MS) return;
@@ -136,12 +155,15 @@ export function useExamLockdown({
     };
     const onHide = () => { if (document.hidden) flagAway("Candidate switched away from the exam (tab hidden or minimised)."); };
     const onBlur = () => flagAway("Candidate switched to another window, app or desktop.");
-    const onFocus = () => { setObscured(false); awayFlaggedRef.current = false; };
+    const onFocus = () => { setObscured(false); awayFlaggedRef.current = false; awayNoted = false; };
     const onFsChange = () => {
       const fs = !!document.fullscreenElement;
       setFullscreen(fs);
       if (!fs && rulesRef.current.fullscreen) {
-        emit({ type: "fullscreen_exit", severity: "high", message: "Candidate exited fullscreen mode." });
+        const message = "Candidate exited fullscreen mode.";
+        // The exam page still asks them to go back into fullscreen either way; this only decides whether it counts as a violation.
+        if (settling()) emit({ type: "fullscreen_exit", severity: "info", message: startNote(message) });
+        else emit({ type: "fullscreen_exit", severity: "high", message });
       }
     };
 
@@ -157,13 +179,20 @@ export function useExamLockdown({
       removeEventListener?: (t: string, fn: () => void) => void;
     };
     let wasExtended = false;
+    let extendedAtStart = false; // seen while the exam was starting: only counts if it's still there once the window is over
     const checkDisplays = () => {
       if (!rulesRef.current.tabSwitchDetection) { setExtraDisplay(false); return; }
       const ext = !!scr.isExtended;
-      setExtraDisplay(ext);
+      setExtraDisplay(ext); // the exam is blocked straight away either way; the screen tells them to disconnect it
+      const message = "A second display was detected — disconnect extra monitors to continue.";
       if (ext && !wasExtended) {
-        emit({ type: "multi_monitor", severity: "high", message: "A second display was detected — disconnect extra monitors to continue." });
+        if (settling()) { extendedAtStart = true; emit({ type: "multi_monitor", severity: "info", message: startNote(message) }); }
+        else emit({ type: "multi_monitor", severity: "high", message });
+      } else if (ext && extendedAtStart && !settling()) {
+        extendedAtStart = false;
+        emit({ type: "multi_monitor", severity: "high", message: "A second display is still connected." });
       }
+      if (!ext) extendedAtStart = false;
       wasExtended = ext;
     };
 
@@ -177,7 +206,10 @@ export function useExamLockdown({
         emit({ type: "tab_blur", severity: "high", message: "Picture-in-Picture was opened over the exam." });
         try { void docPip.exitPictureInPicture?.(); } catch { /* ignore */ }
       }
-      if (document.hidden || !document.hasFocus()) flagAway("Candidate is not focused on the exam window.");
+      if (document.hidden || !document.hasFocus()) {
+        // The detail helps a proctor (or us) see afterwards why the browser reported the exam as unfocused.
+        flagAway(`Candidate is not focused on the exam window (page ${document.hidden ? "hidden" : "visible"}, window focus ${document.hasFocus() ? "yes" : "no"}).`);
+      }
     };
 
     document.addEventListener("copy", onCopy);

@@ -17,6 +17,7 @@ import { useBandwidthManager } from "@/lib/bandwidthManager";
 import { getSnapshotConfig, captureAdaptiveSnapshot, getBandwidthModeLabel } from "@/lib/adaptiveSnapshot";
 import { useBatchedUploader, type ControlState } from "@/lib/batchedUploader";
 import { useOfflineSync, useSustained } from "@/lib/useOfflineSync";
+import { answerStamp } from "@/lib/answerStamp";
 import { CodeAnswer } from "@/components/CodeAnswer";
 import { Calculator } from "@/components/Calculator";
 import { MediaStimulus } from "@/components/MediaStimulus";
@@ -204,8 +205,14 @@ export function Session() {
     setViolationCount((c) => c + 1);
   }, [attemptId, useBatching, batch]);
 
-  const { videoRef, cameraReady, faceStatus } = useProctoring({ active: !!data && proctored && (ld?.webcam ?? true), onEvent, audioMonitoring: ld?.audioMonitoring && !reader.speaking });
-  const lockdown = useExamLockdown({ active: !!data && proctored, onEvent, rules: ld });
+  const { videoRef, cameraReady, faceStatus, error: cameraError } = useProctoring({ active: !!data && proctored && (ld?.webcam ?? true), onEvent, audioMonitoring: ld?.audioMonitoring && !reader.speaking });
+  // While the browser's camera prompt is still open it holds the focus; the start-up window (shared/startGrace.ts) waits for it.
+  const awaitingCamera = proctored && (ld?.webcam ?? true) && !cameraReady && !cameraError;
+  const lockdown = useExamLockdown({ active: !!data && proctored, onEvent, rules: ld, holdFlags: awaitingCamera });
+  // Until the student has been in fullscreen once, the screen asks them to enter it (nothing has been recorded); only after that
+  // does it say they left it.
+  const [everFullscreen, setEverFullscreen] = useState(false);
+  useEffect(() => { if (lockdown.fullscreen) setEverFullscreen(true); }, [lockdown.fullscreen]);
   const geo = useGeofenceMonitor({
     active: !!data && proctored && !!ld?.requireGeofence && !!ld?.geofenceContinuousMonitoring,
     attemptId, intervalSec: ld?.geofenceCheckIntervalSec ?? 60,
@@ -475,9 +482,11 @@ export function Session() {
 
   const saveAnswer = (questionId: string, value: string) => {
     setAnswers((prev) => ({ ...prev, [questionId]: value }));
-    sync.setAnswer(questionId, value); // resilient: buffered, retried, persisted
+    // Both copies carry the same "set at" number, so the server can tell which of two arrivals is the newer answer.
+    const at = answerStamp();
+    sync.setAnswer(questionId, value, at); // resilient: buffered, retried, persisted
     // Also save to IndexedDB for extra durability (crash recovery)
-    offlineSync.queueAnswer(questionId, value);
+    offlineSync.queueAnswer(questionId, value, at);
   };
 
   const toggleFlag = (qid: string) =>
@@ -568,12 +577,14 @@ export function Session() {
       {proctored && (ld?.fullscreen ?? true) && !lockdown.fullscreen && (
         <div className="fixed inset-0 z-50 flex flex-col items-center justify-center gap-4 bg-[var(--color-navy)] text-white">
           <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-[var(--card)]/15"><Lock className="h-7 w-7" /></div>
-          <p className="text-xl font-bold">This exam is locked to fullscreen</p>
+          <p className="text-xl font-bold">{everFullscreen ? "This exam is locked to fullscreen" : "Enter fullscreen to begin"}</p>
           <p className="max-w-md text-center text-sm text-white/70">
-            You left fullscreen mode. Re-enter fullscreen to continue your exam — your time keeps running and this was recorded.
+            {everFullscreen
+              ? "You left fullscreen mode. Re-enter fullscreen to continue your exam — your time keeps running and this was recorded."
+              : "This exam is taken in fullscreen. Click the button to go into fullscreen and continue — your time keeps running. Nothing has been recorded against you."}
           </p>
           <button onClick={lockdown.requestFullscreen} className="btn btn-primary mt-1 h-11">
-            <Maximize className="h-4 w-4" /> Return to fullscreen
+            <Maximize className="h-4 w-4" /> {everFullscreen ? "Return to fullscreen" : "Enter fullscreen"}
           </button>
         </div>
       )}
@@ -584,7 +595,7 @@ export function Session() {
           <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-[var(--card)]/15"><Lock className="h-7 w-7" /></div>
           <p className="text-xl font-bold">Disconnect additional displays</p>
           <p className="max-w-md text-center text-sm text-white/70">
-            A second screen was detected. Proctored exams must run on a single display — disconnect any extra monitors to continue. Your time keeps running and this was recorded.
+            A second screen was detected. Proctored exams must run on a single display — disconnect any extra monitors to continue. Your time keeps running, and if it stays connected it is recorded as a violation.
           </p>
         </div>
       )}
