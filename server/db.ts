@@ -276,7 +276,6 @@ const be = () => {
 // advisory lock on a dedicated connection lets the second copy notice and say so loudly.
 let instanceConflict = false;
 let instanceLockClient: { end: () => Promise<void> } | null = null;
-let stopInstanceRecheck: (() => void) | null = null;
 export const hasInstanceConflict = () => instanceConflict;
 
 /** Runs `tryOnce` every `ms` until it reports success, then calls `onDone` and stops. Attempts never
@@ -296,18 +295,28 @@ export function pollUntil(tryOnce: () => Promise<boolean>, ms: number, onDone: (
 }
 
 /** One attempt at the lock, on a dedicated connection that is kept open while we hold it. */
-async function tryTakeInstanceLock(url: string): Promise<boolean> {
+async function tryTakeInstanceLock(url: string, onLost: () => void): Promise<boolean> {
   const pgModule = (await import("pg")) as unknown as {
     default?: { Client: new (cfg: unknown) => PgClient };
     Client?: new (cfg: unknown) => PgClient;
   };
   const Client = pgModule.Client ?? pgModule.default!.Client;
-  const client = new Client({ connectionString: url, ssl: process.env.DATABASE_SSL === "false" ? undefined : { rejectUnauthorized: false } });
-  await client.connect();
+  const client = new Client({ connectionString: url, connectionTimeoutMillis: 10000, ssl: process.env.DATABASE_SSL === "false" ? undefined : { rejectUnauthorized: false } });
+  let lost = false;
+  const disconnected = () => {
+    if (lost) return;
+    lost = true;
+    if (instanceLockClient !== client) return;
+    instanceConflict = true;
+    onLost();
+  };
+  client.on("error", disconnected);
+  client.on("end", disconnected);
   let won = false;
   try {
+    await client.connect();
     const { rows } = await client.query("select pg_try_advisory_lock(727001) as ok");
-    won = !!rows[0]?.ok;
+    won = !lost && !!rows[0]?.ok;
   } finally {
     if (won) instanceLockClient = client;
     else await client.end().catch(() => { /* ignore */ });
@@ -316,29 +325,24 @@ async function tryTakeInstanceLock(url: string): Promise<boolean> {
 }
 
 /** Returns false if another process already holds the lock (or true / not applicable). */
-export async function claimInstanceLock(): Promise<boolean> {
+export async function claimInstanceLock(onLost: () => void): Promise<boolean> {
   const url = process.env.DATABASE_URL;
-  if (!url || be().kind !== "postgres") return true;
-  try {
-    if (await tryTakeInstanceLock(url)) return true;
-  } catch {
-    return true; // never block startup over a diagnostic
-  }
-  instanceConflict = true;
-  // The other copy may only be shutting down (a host restart briefly overlaps old and new). Keep
-  // checking: once the lock frees we take it and the warning clears, so /api/health stays truthful.
-  stopInstanceRecheck = pollUntil(() => tryTakeInstanceLock(url), 60_000, () => {
-    instanceConflict = false;
-    console.info("✅ The other Oriole process has stopped — this one now holds the instance lock.");
-  });
-  return false;
+  if (!url) return true;
+  const acquired = await tryTakeInstanceLock(url, onLost);
+  instanceConflict = !acquired;
+  return acquired;
 }
 interface PgClient {
+  on: (event: "error" | "end", listener: () => void) => void;
   connect: () => Promise<void>;
   query: (sql: string) => Promise<{ rows: { ok?: boolean }[] }>;
   end: () => Promise<void>;
 }
-export async function releaseInstanceLock() { stopInstanceRecheck?.(); stopInstanceRecheck = null; try { await instanceLockClient?.end(); } catch { /* ignore */ } instanceLockClient = null; }
+export async function releaseInstanceLock() {
+  const client = instanceLockClient;
+  instanceLockClient = null;
+  await client?.end().catch(() => { /* connection already lost */ });
+}
 
 // Serializes full-mirror flushes: the delete-then-reinsert in write() is not
 // safe to run concurrently on a real (non-PGlite) backend — two overlapping
@@ -362,7 +366,7 @@ export const db: {
    *  in-memory mirror. Update db.data yourself, and only AFTER this resolves
    *  successfully: mutating it inside `fn` (or before awaiting this call)
    *  would leave the in-memory mirror ahead of the database on a rollback. */
-  transaction: (fn: (tx: { upsert: <K extends keyof Schema>(key: K, item: Schema[K][number]) => Promise<void> }) => Promise<void>) => Promise<void>;
+  transaction: (fn: (tx: { upsert: <K extends keyof Schema>(key: K, item: Schema[K][number]) => Promise<void>; upsertAnswers: (tenantId: string | null, answers: Answer[]) => Promise<void> }) => Promise<void>) => Promise<void>;
   remove: (key: keyof Schema, id: string) => Promise<void>;
   removeMany: (key: keyof Schema, ids: string[]) => Promise<void>;
   close: () => Promise<void>;
@@ -422,6 +426,17 @@ export const db: {
   async transaction(fn) {
     await be().transaction(async (tx) => {
       await fn({
+        async upsertAnswers(tenantId, answers) {
+          // Bound the size of each statement for exams with large file answers.
+          for (let offset = 0; offset < answers.length; offset += 25) {
+            await tx.query(
+              `insert into answers(id, attempt_id, doc, tenant_id)
+               select doc->>'id', doc->>'attemptId', doc, $2 from jsonb_array_elements($1::jsonb) as docs(doc)
+               on conflict (id) do update set doc = excluded.doc, attempt_id = excluded.attempt_id, tenant_id = excluded.tenant_id`,
+              [JSON.stringify(answers.slice(offset, offset + 25)), tenantId],
+            );
+          }
+        },
         async upsert(key, item) {
           const meta = TABLE_BY_KEY.get(key)!;
           const id = String((item as unknown as Record<string, unknown>)[meta.idField]);
@@ -679,6 +694,13 @@ export const answerStore = {
       map.set(r.doc.attemptId, arr);
     }
     return map;
+  },
+  async answeredCounts(attemptIds: string[]): Promise<Map<string, number>> {
+    if (!attemptIds.length) return new Map();
+    const { rows } = await be().query<{attempt_id: string; count: string}>(
+      `select attempt_id, count(*)::text as count from answers
+       where attempt_id = any($1::text[]) and doc->>'value' <> '' group by attempt_id`, [attemptIds]);
+    return new Map(rows.map((row) => [row.attempt_id, Number(row.count)]));
   },
   async byId(id: string): Promise<Answer | null> {
     const { rows } = await be().query<{ doc: Answer }>(`select doc from answers where id = $1`, [id]);

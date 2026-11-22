@@ -2,6 +2,7 @@ import express from "express";
 import { PDFDocument, StandardFonts } from "pdf-lib";
 import type { Request, Response } from "express";
 import cookieParser from "cookie-parser";
+import { compareLoginPassword } from "./login-passwords.ts";
 import bcrypt from "bcryptjs";
 import { nanoid } from "nanoid";
 import path from "node:path";
@@ -258,6 +259,12 @@ app.use((req, res, next) => {
   next();
 });
 
+app.use((req, res, next) => {
+  if (hasInstanceConflict() && req.path !== "/api/health" && req.path !== "/api/ready") {
+    return res.status(503).json({ error: "This process lost its database instance lock." });
+  }
+  next();
+});
 app.use(httpLogger); // structured request/response logging
 app.use(reliabilityMiddleware); // Status & Reliability Center — real per-request latency/error instrumentation
 app.use(securityHeaders); // helmet security headers
@@ -341,14 +348,17 @@ async function rehashIfNeeded(user: User, plaintext: string): Promise<void> {
 app.post("/api/auth/login", validate(loginSchema), async (req, res) => {
   const { email, password, remember, portal } = req.body as { email: string; password: string; remember?: boolean; portal?: "student" | "staff" };
   const user = db.data!.users.find((u) => u.email.toLowerCase() === String(email).toLowerCase());
-  // Async bcrypt (not the sync variant): hashing is CPU-heavy, and the sync call
-  // blocks the single event loop — during a login stampede that freezes every
-  // other in-flight request (snapshots, answer saves). The async API yields.
+  // Password checks run on worker threads so exam requests can proceed during a login burst.
   // Always run a bcrypt comparison, even when the email doesn't exist — otherwise
   // a nonexistent-email request short-circuits before ever calling bcrypt while a
   // wrong-password request takes ~100ms, letting an attacker measure response
   // time to enumerate which emails have accounts (CWE-208 timing side-channel).
-  const passwordOk = await bcrypt.compare(String(password), user?.passwordHash ?? DUMMY_BCRYPT_HASH);
+  let passwordOk: boolean;
+  try {
+    passwordOk = await compareLoginPassword(String(password), user?.passwordHash ?? DUMMY_BCRYPT_HASH);
+  } catch {
+    return res.status(503).json({ error: "Sign-in is temporarily busy. Please retry shortly." });
+  }
   if (!user || !passwordOk) {
     await recordAuthAudit(req, "auth.login_failed", String(email));
     return res.status(401).json({ error: "Invalid email or password." });
@@ -741,7 +751,12 @@ app.post("/api/super-admin/auth/login", validate(loginSchema), async (req, res) 
   // Same timing-safe pattern as tenant login (server/index.ts, /api/auth/login):
   // bcrypt.compare always runs, even for a nonexistent email, against the same
   // DUMMY_BCRYPT_HASH — no email-enumeration timing side-channel.
-  const passwordOk = await bcrypt.compare(String(password), superAdmin?.passwordHash ?? DUMMY_BCRYPT_HASH);
+  let passwordOk: boolean;
+  try {
+    passwordOk = await compareLoginPassword(String(password), superAdmin?.passwordHash ?? DUMMY_BCRYPT_HASH);
+  } catch {
+    return res.status(503).json({ error: "Sign-in is temporarily busy. Please retry shortly." });
+  }
   if (!superAdmin || !passwordOk || superAdmin.disabled) {
     // A disabled account gets the exact same generic error as a wrong
     // password — revocation status must never be observable from the
@@ -2945,54 +2960,65 @@ app.get("/api/attempts/:id/media/:assetId", requireAuth, async (req, res) => {
   serveMediaAsset(res, asset);
 });
 
-app.post("/api/attempts/:id/answer", requireAuth, async (req, res) => {
+const attemptWrites = new Map<string, Promise<unknown>>();
+function withAttemptWrite<T>(id: string, write: () => Promise<T>): Promise<T> {
+  const task = (attemptWrites.get(id) ?? Promise.resolve()).catch(() => {}).then(write);
+  attemptWrites.set(id, task);
+  return task.finally(() => {
+    if (attemptWrites.get(id) === task) attemptWrites.delete(id);
+  });
+}
+
+app.post("/api/attempts/:id/answer", requireAuth, async (req, res, next) => {
   const user = currentUser(req)!;
   const attempt = db.data!.attempts.find((a) => a.id === req.params.id && a.candidateId === user.id);
   if (!attempt) return res.status(404).json({ error: "Attempt not found." });
-  const deadline = attemptDeadlineMs(attempt);
-  const { questionId, value, clientSavedAt } = req.body ?? {};
-  const lateSync = attempt.status !== "in_progress" && lateSyncEligible(attempt, deadline, clientSavedAt);
-  if (attempt.status !== "in_progress" && !lateSync) return res.status(409).json({ error: "Attempt already submitted." });
-  const examForAnswer = db.data!.exams.find((e) => e.id === attempt.examId);
-  const sebAns = verifySeb(req, examForAnswer);
-  if (!sebAns.ok) return res.status(403).json({ error: sebAns.reason, sebRequired: true });
-  // Hard close: no answers accepted once the server-side deadline has passed
-  // — unless this is a legitimate late-grace catch-up (checked above).
-  if (Date.now() > deadline && !lateSync) return res.status(409).json({ error: "Time is up — this exam has closed." });
-  const question = servedQuestions(attempt).find((q) => q.id === questionId);
-  if (!question) return res.status(400).json({ error: "Invalid question." });
-  if (question.type === "file_upload" && value) {
-    const v = await validateUploadAnswer(String(value));
-    if (!v.ok) return res.status(400).json({ error: v.reason });
-  }
-
-  const answer = await answerStore.prepareResponse(attempt.id, questionId, value);
-
-  if (lateSync) {
-    // Re-grade just this one answer and refresh the attempt's aggregate score
-    // — the attempt is already submitted, so every other already-graded
-    // answer is left untouched rather than re-running the whole exam's grading.
-    const exam = db.data!.exams.find((e) => e.id === attempt.examId);
-    const r = gradeOne(paramComputed(question, attempt), answer.value, { negativeMarking: exam?.negativeMarking ?? 0, partialCredit: exam?.partialCredit ?? false });
-    answer.awardedPoints = r.awarded;
-    answer.correct = r.correct;
-    answer.needsReview = r.needsReview;
-    answer.gradedBy = r.needsReview ? null : "auto";
-    await answerStore.upsert(answer);
-    if (r.needsReview) attempt.gradingStatus = "pending_review";
-    const allAnswers = await answerStore.forAttempt(attempt.id);
-    const { passed } = recomputeAttempt(attempt, allAnswers);
-    if (attempt.gradingStatus === "auto_graded" && passed) {
-      const cert = issueCertificate(attempt);
-      if (cert) await db.upsert("certificates", cert);
+  return withAttemptWrite(attempt.id, async () => {
+    const deadline = attemptDeadlineMs(attempt);
+    const { questionId, value, clientSavedAt } = req.body ?? {};
+    const lateSync = attempt.status !== "in_progress" && lateSyncEligible(attempt, deadline, clientSavedAt);
+    if (attempt.status !== "in_progress" && !lateSync) return res.status(409).json({ error: "Attempt already submitted." });
+    const examForAnswer = db.data!.exams.find((e) => e.id === attempt.examId);
+    const sebAns = verifySeb(req, examForAnswer);
+    if (!sebAns.ok) return res.status(403).json({ error: sebAns.reason, sebRequired: true });
+    // Hard close: no answers accepted once the server-side deadline has passed
+    // — unless this is a legitimate late-grace catch-up (checked above).
+    if (Date.now() > deadline && !lateSync) return res.status(409).json({ error: "Time is up — this exam has closed." });
+    const question = servedQuestions(attempt).find((q) => q.id === questionId);
+    if (!question) return res.status(400).json({ error: "Invalid question." });
+    if (question.type === "file_upload" && value) {
+      const v = await validateUploadAnswer(String(value));
+      if (!v.ok) return res.status(400).json({ error: v.reason });
     }
-    await db.upsert("attempts", attempt);
-    await recordAudit(req, "attempt.late_sync_accepted", `${attempt.id} · ${question.prompt.slice(0, 60)}`);
-    return res.json({ ok: true, lateSync: true });
-  }
 
-  await answerStore.upsert(answer);
-  res.json({ ok: true });
+    const answer = await answerStore.prepareResponse(attempt.id, questionId, value);
+
+    if (lateSync) {
+      // Re-grade just this one answer and refresh the attempt's aggregate score
+      // — the attempt is already submitted, so every other already-graded
+      // answer is left untouched rather than re-running the whole exam's grading.
+      const exam = db.data!.exams.find((e) => e.id === attempt.examId);
+      const r = gradeOne(paramComputed(question, attempt), answer.value, { negativeMarking: exam?.negativeMarking ?? 0, partialCredit: exam?.partialCredit ?? false });
+      answer.awardedPoints = r.awarded;
+      answer.correct = r.correct;
+      answer.needsReview = r.needsReview;
+      answer.gradedBy = r.needsReview ? null : "auto";
+      await answerStore.upsert(answer);
+      if (r.needsReview) attempt.gradingStatus = "pending_review";
+      const allAnswers = await answerStore.forAttempt(attempt.id);
+      const { passed } = recomputeAttempt(attempt, allAnswers);
+      if (attempt.gradingStatus === "auto_graded" && passed) {
+        const cert = issueCertificate(attempt);
+        if (cert) await db.upsert("certificates", cert);
+      }
+      await db.upsert("attempts", attempt);
+      await recordAudit(req, "attempt.late_sync_accepted", `${attempt.id} · ${question.prompt.slice(0, 60)}`);
+      return res.json({ ok: true, lateSync: true });
+    }
+
+    await answerStore.upsert(answer);
+    res.json({ ok: true });
+  }).catch(next);
 });
 
 app.post("/api/attempts/:id/proctor-event", requireAuth, async (req, res) => {
@@ -3082,14 +3108,17 @@ app.post("/api/attempts/:id/snapshot", requireAuth, async (req, res) => {
  *   a: Answer[]        - Answers [{questionId, value, at}]
  *   g: Geofence        - Geofence ping {lat, lng, accuracy, deviceId, clientError?}
  */
-app.post("/api/attempts/:id/batch", requireAuth, async (req, res) => {
+app.post("/api/attempts/:id/batch", requireAuth, (req, res, next) => {
+  void handleAttemptBatch(req, res).catch(next);
+});
+
+async function handleAttemptBatch(req: Request, res: Response) {
   const user = currentUser(req)!;
   const attempt = db.data!.attempts.find((a) => a.id === req.params.id && a.candidateId === user.id);
   if (!attempt) return res.status(404).json({ error: "Attempt not found." });
 
   const exam = db.data!.exams.find((e) => e.id === attempt.examId);
   const isSubmitted = attempt.status === "submitted";
-  const deadline = attemptDeadlineMs(attempt);
   const ld = exam?.lockdown;
 
   // Result tracking
@@ -3151,63 +3180,66 @@ app.post("/api/attempts/:id/batch", requireAuth, async (req, res) => {
   // Process answers
   const answers = req.body?.a;
   if (Array.isArray(answers)) {
-    for (const ans of answers) {
-      const { questionId, value, at: clientSavedAt } = ans ?? {};
-      if (!questionId) continue;
+    await withAttemptWrite(attempt.id, async () => {
+      const deadline = attemptDeadlineMs(attempt);
+      for (const ans of answers) {
+        const { questionId, value, at: clientSavedAt } = ans ?? {};
+        if (!questionId) continue;
 
-      const lateSync = attempt.status !== "in_progress" && lateSyncEligible(attempt, deadline, clientSavedAt);
-      if (attempt.status !== "in_progress" && !lateSync) {
-        answerResults.push({ questionId, ok: false, error: "Attempt already submitted." });
-        continue;
-      }
-
-      // Hard close check
-      if (Date.now() > deadline && !lateSync) {
-        answerResults.push({ questionId, ok: false, error: "Time is up." });
-        continue;
-      }
-
-      const question = servedQuestions(attempt).find((q) => q.id === questionId);
-      if (!question) {
-        answerResults.push({ questionId, ok: false, error: "Invalid question." });
-        continue;
-      }
-
-      // File upload validation
-      if (question.type === "file_upload" && value) {
-        const v = await validateUploadAnswer(String(value));
-        if (!v.ok) {
-          answerResults.push({ questionId, ok: false, error: v.reason });
+        const lateSync = attempt.status !== "in_progress" && lateSyncEligible(attempt, deadline, clientSavedAt);
+        if (attempt.status !== "in_progress" && !lateSync) {
+          answerResults.push({ questionId, ok: false, error: "Attempt already submitted." });
           continue;
         }
-      }
 
-      const answer = await answerStore.prepareResponse(attempt.id, questionId, value);
-
-      if (lateSync) {
-        const r = gradeOne(paramComputed(question, attempt), answer.value, {
-          negativeMarking: exam?.negativeMarking ?? 0,
-          partialCredit: exam?.partialCredit ?? false,
-        });
-        answer.awardedPoints = r.awarded;
-        answer.correct = r.correct;
-        answer.needsReview = r.needsReview;
-        answer.gradedBy = r.needsReview ? null : "auto";
-        await answerStore.upsert(answer);
-        if (r.needsReview) attempt.gradingStatus = "pending_review";
-        const allAnswers = await answerStore.forAttempt(attempt.id);
-        const { passed } = recomputeAttempt(attempt, allAnswers);
-        if (attempt.gradingStatus === "auto_graded" && passed) {
-          const cert = issueCertificate(attempt);
-          if (cert) await db.upsert("certificates", cert);
+        // Hard close check
+        if (Date.now() > deadline && !lateSync) {
+          answerResults.push({ questionId, ok: false, error: "Time is up." });
+          continue;
         }
-        await db.upsert("attempts", attempt);
-        answerResults.push({ questionId, ok: true, lateSync: true });
-      } else {
-        await answerStore.upsert(answer);
-        answerResults.push({ questionId, ok: true });
+
+        const question = servedQuestions(attempt).find((q) => q.id === questionId);
+        if (!question) {
+          answerResults.push({ questionId, ok: false, error: "Invalid question." });
+          continue;
+        }
+
+        // File upload validation
+        if (question.type === "file_upload" && value) {
+          const v = await validateUploadAnswer(String(value));
+          if (!v.ok) {
+            answerResults.push({ questionId, ok: false, error: v.reason });
+            continue;
+          }
+        }
+
+        const answer = await answerStore.prepareResponse(attempt.id, questionId, value);
+
+        if (lateSync) {
+          const r = gradeOne(paramComputed(question, attempt), answer.value, {
+            negativeMarking: exam?.negativeMarking ?? 0,
+            partialCredit: exam?.partialCredit ?? false,
+          });
+          answer.awardedPoints = r.awarded;
+          answer.correct = r.correct;
+          answer.needsReview = r.needsReview;
+          answer.gradedBy = r.needsReview ? null : "auto";
+          await answerStore.upsert(answer);
+          if (r.needsReview) attempt.gradingStatus = "pending_review";
+          const allAnswers = await answerStore.forAttempt(attempt.id);
+          const { passed } = recomputeAttempt(attempt, allAnswers);
+          if (attempt.gradingStatus === "auto_graded" && passed) {
+            const cert = issueCertificate(attempt);
+            if (cert) await db.upsert("certificates", cert);
+          }
+          await db.upsert("attempts", attempt);
+          answerResults.push({ questionId, ok: true, lateSync: true });
+        } else {
+          await answerStore.upsert(answer);
+          answerResults.push({ questionId, ok: true });
+        }
       }
-    }
+    });
   }
 
   // Process geofence ping (mirrors /api/attempts/:id/geofence-ping logic)
@@ -3297,7 +3329,7 @@ app.post("/api/attempts/:id/batch", requireAuth, async (req, res) => {
     answerResults: answerResults.length > 0 ? answerResults : undefined,
     autoSubmitted: autoSubmitted || undefined,
   });
-});
+}
 
 /** Recompute an attempt's score/passed from the points currently awarded on its answers. */
 function recomputeAttempt(attempt: Attempt, answers: Answer[]) {
@@ -3381,13 +3413,12 @@ function gradeAttempt(attempt: Attempt, answers: Answer[]) {
   attempt.submittedAt = now();
   attempt.gradingStatus = needsReview ? "pending_review" : "auto_graded";
   attempt.releasedAt = needsReview ? null : now();
-  const { score, passed, exam } = recomputeAttempt(attempt, answers);
-  dispatchWebhook(attempt.tenantId ?? null, "attempt.submitted", { attemptId: attempt.id, examId: attempt.examId, candidateId: attempt.candidateId, score, passed, gradingStatus: attempt.gradingStatus });
-  return { score, passed, exam, needsReview };
+  const { score, passed } = recomputeAttempt(attempt, answers);
+  return { score, passed, needsReview };
 }
 
 /** Issue a certificate for a passed attempt if one doesn't already exist. */
-function issueCertificate(attempt: Attempt): Certificate | null {
+function buildCertificate(attempt: Attempt): Certificate | null {
   if (!attempt.passed) return null;
   const exam = db.data!.exams.find((e) => e.id === attempt.examId);
   if (exam?.practice) return null; // practice attempts never earn certificates
@@ -3402,8 +3433,18 @@ function issueCertificate(attempt: Attempt): Certificate | null {
     score: attempt.score!,
     issuedAt: now(),
   };
+  return cert;
+}
+
+function publishCertificate(cert: Certificate) {
+  if (db.data!.certificates.some((c) => c.id === cert.id)) return;
   db.data!.certificates.push(cert);
   dispatchWebhook(cert.tenantId ?? null, "certificate.issued", { certNumber: cert.certNumber, candidateId: cert.candidateId, examId: cert.examId, score: cert.score });
+}
+
+function issueCertificate(attempt: Attempt): Certificate | null {
+  const cert = buildCertificate(attempt);
+  if (cert) publishCertificate(cert);
   return cert;
 }
 
@@ -3414,28 +3455,42 @@ function inEventGrace(a: Attempt): boolean {
 }
 
 /**
- * Finalize an in-progress attempt: grade it, mark it submitted + terminated,
- * issue a certificate if earned, persist, and notify. No-op if already
- * submitted. Shared by the proctor "terminate" action and the server-side
- * violation enforcement so both end an exam identically. Returns true if it
- * actually finalized the attempt.
+ * Grade and commit the submission before updating the mirror or sending notifications.
+ * Manual, forced, and overdue submissions go through the same per-attempt queue.
  */
+async function finalizeAttempt(a: Attempt, options: { reason?: string; overdue?: boolean } = {}) {
+  return withAttemptWrite(a.id, async () => {
+    if (a.status === "submitted" || (options.overdue && (a.status !== "in_progress" || Date.now() <= attemptDeadlineMs(a)))) return null;
+
+    const staged = { ...a };
+    if (options.reason) {
+      staged.paused = false;
+      staged.pausedAt = null;
+      staged.terminated = true;
+      staged.terminationReason = options.reason;
+    }
+    const answers = await answerStore.forAttempt(a.id);
+    const { score, passed, needsReview } = gradeAttempt(staged, answers);
+    const reg = db.data!.registrations.find((r) => r.id === a.registrationId);
+    const certificate = !needsReview && passed ? buildCertificate(staged) : null;
+    await db.transaction(async (tx) => {
+      await tx.upsertAnswers(staged.tenantId ?? null, answers);
+      await tx.upsert("attempts", staged);
+      if (reg) await tx.upsert("registrations", { ...reg, status: "submitted" });
+      if (certificate) await tx.upsert("certificates", certificate);
+    });
+
+    Object.assign(a, staged);
+    if (reg) reg.status = "submitted";
+    dispatchWebhook(a.tenantId ?? null, "attempt.submitted", { attemptId: a.id, examId: a.examId, candidateId: a.candidateId, score, passed, gradingStatus: a.gradingStatus });
+    if (certificate) publishCertificate(certificate);
+    if (!options.overdue && !needsReview) void notifyResultReleased(a);
+    return { attempt: a, certificate, pendingReview: needsReview };
+  });
+}
+
 async function forceSubmitAttempt(a: Attempt, reason: string): Promise<boolean> {
-  if (a.status === "submitted") return false;
-  const answers = await answerStore.forAttempt(a.id);
-  a.paused = false; a.pausedAt = null;
-  const { needsReview, passed } = gradeAttempt(a, answers);
-  a.terminated = true;
-  a.terminationReason = reason;
-  const reg = db.data!.registrations.find((r) => r.id === a.registrationId);
-  if (reg) reg.status = "submitted";
-  const certificate = needsReview ? null : (passed ? issueCertificate(a) : null);
-  for (const ans of answers) await answerStore.upsert(ans);
-  await db.upsert("attempts", a);
-  if (reg) await db.upsert("registrations", reg);
-  if (certificate) await db.upsert("certificates", certificate);
-  if (!needsReview) void notifyResultReleased(a);
-  return true;
+  return (await finalizeAttempt(a, { reason })) !== null;
 }
 
 /**
@@ -3521,7 +3576,7 @@ app.post("/api/attempts/:id/wake-lock-event", requireAuth, async (req, res) => {
   res.status(400).json({ error: "Unknown wake-lock event type." });
 });
 
-app.post("/api/attempts/:id/submit", requireAuth, async (req, res) => {
+app.post("/api/attempts/:id/submit", requireAuth, async (req, res, next) => {
   const user = currentUser(req)!;
   const attempt = db.data!.attempts.find((a) => a.id === req.params.id && a.candidateId === user.id);
   if (!attempt) return res.status(404).json({ error: "Attempt not found." });
@@ -3531,24 +3586,11 @@ app.post("/api/attempts/:id/submit", requireAuth, async (req, res) => {
   const examForSubmit = db.data!.exams.find((e) => e.id === attempt.examId);
   const sebSub = verifySeb(req, examForSubmit);
   if (!sebSub.ok) return res.status(403).json({ error: sebSub.reason, sebRequired: true });
-  const answers = await answerStore.forAttempt(attempt.id);
-  const { passed, needsReview } = gradeAttempt(attempt, answers);
-
-  const reg = db.data!.registrations.find((r) => r.id === attempt.registrationId);
-  if (reg) reg.status = "submitted";
-
-  // Certificate is only issued once the result is final. When short answers
-  // await a human grade, it's deferred until the grader releases the result.
-  const certificate = needsReview ? null : (passed ? issueCertificate(attempt) : null);
-  // Persist only the rows this submission touched (graded answers + attempt + reg + cert).
-  for (const ans of answers) await answerStore.upsert(ans);
-  await db.upsert("attempts", attempt);
-  if (reg) await db.upsert("registrations", reg);
-  if (certificate) await db.upsert("certificates", certificate);
-  // Auto-graded results are available immediately → notify. Pending-review
-  // results are emailed later, when a grader releases them.
-  if (!needsReview) void notifyResultReleased(attempt);
-  res.json({ attempt, certificate, pendingReview: needsReview });
+  try {
+    res.json(await finalizeAttempt(attempt) ?? { attempt });
+  } catch (error) {
+    next(error);
+  }
 });
 
 // ---------------------------------------------------------------- RESULTS
@@ -5306,9 +5348,9 @@ app.post("/api/admin/regrades/:id/resolve", requirePermission("grading.regrade")
 app.get("/api/admin/live", requirePermission("monitor.view"), async (req, res) => {
   const inProgress = db.data!.attempts.filter((a) => a.status === "in_progress" && a.tenantId === currentTenantId(req));
   const evMap = await proctorStore.forAttempts(inProgress.map((a) => a.id));
-  const ansMap = await answerStore.forAttempts(inProgress.map((a) => a.id));
+  const answeredCounts = await answerStore.answeredCounts(inProgress.map((a) => a.id));
   const geoMap = await geofenceStore.forAttempts(inProgress.map((a) => a.id));
-  const snapMap = await snapshotStore.latestForAttempts(inProgress.map((a) => a.id)); // one query, not one per candidate
+  const snapMap = req.query.snapshots === "0" ? null : await snapshotStore.latestForAttempts(inProgress.map((a) => a.id));
   // Look names and question counts up once instead of scanning whole tables per session.
   const candidateIds = new Set(inProgress.map((a) => a.candidateId));
   const names = new Map<string, string>();
@@ -5321,7 +5363,7 @@ app.get("/api/admin/live", requirePermission("monitor.view"), async (req, res) =
     const exam = db.data!.exams.find((e) => e.id === a.examId);
     const events = evMap.get(a.id) ?? [];
     const questionCount = qCounts.get(a.examId) ?? 0;
-    const answeredCount = (ansMap.get(a.id) ?? []).filter((an) => an.value).length;
+    const answeredCount = answeredCounts.get(a.id) ?? 0;
     const geoLogs = geoMap.get(a.id) ?? [];
     const lastGeo = geoLogs[geoLogs.length - 1] ?? null;
     return {
@@ -5336,7 +5378,7 @@ app.get("/api/admin/live", requirePermission("monitor.view"), async (req, res) =
       answeredCount,
       questionCount,
       recentEvents: events.slice(-4).reverse(),
-      snapshot: snapMap.has(a.id) ? (decryptString(snapMap.get(a.id)!.dataUrl) ?? null) : null,
+      snapshot: snapMap?.has(a.id) ? (decryptString(snapMap.get(a.id)!.dataUrl) ?? null) : null,
       paused: !!a.paused,
       pauseReason: a.pauseReason ?? null,
       geofence: exam?.lockdown?.requireGeofence ? {
@@ -9062,6 +9104,7 @@ app.patch("/api/admin/team/:id/custom-role", requirePermission("roles.team_manag
 // Liveness: process is up. Readiness: storage is reachable (for load-balancer probes).
 app.get("/api/health", (_req, res) => res.json({ ok: true, uptime: process.uptime(), ...(hasInstanceConflict() ? { instanceConflict: true } : {}) }));
 app.get("/api/ready", async (_req, res) => {
+  if (hasInstanceConflict()) return res.status(503).json({ ok: false });
   try {
     await db.ping();
     res.json({ ok: true, backend: db.backendKind() });
@@ -9102,14 +9145,21 @@ assertProductionEnv();
 if (env.jwtIsDefault) {
   logger.warn("⚠️  JWT_SECRET is not set — using a random per-process key, so all sessions reset on every restart. Set a strong, unique JWT_SECRET on this host for stable sessions.");
 }
-await initDb();
+// Claim before restoring the mirror or running migrations so a second process
+// cannot change state or become ready with a stale view of active exams.
+let stopOnLockLoss = () => {};
+if (!await claimInstanceLock(() => stopOnLockLoss())) {
+  throw new Error("Another Oriole process holds the PostgreSQL instance lock. Only one process may serve this database.");
+}
+try {
+  await initDb();
+  if (hasInstanceConflict()) throw new Error("Lost the PostgreSQL instance lock during startup.");
+} catch (error) {
+  await releaseInstanceLock();
+  throw error;
+}
 scheduleRetention();
 scheduleBackup();
-// Detect a second copy of this app running against the same database (see db.ts). Two copies
-// each keep their own in-memory data, so an exam started on one can look "not found" to the other.
-void claimInstanceLock().then((ok) => {
-  if (!ok) logger.error("ANOTHER Oriole process is already running against this database. Running more than one copy is not supported: each keeps its own in-memory data, so exam sessions can appear to vanish. Limit the app to a single instance in the host settings.");
-});
 scheduleReliability({ dispatchWebhook, sendMail, sendSms, attemptDeadlineMs });
 // Verify SMTP at startup so misconfiguration shows up immediately in the log.
 if (env.isProd && !mailerStatus().live) {
@@ -9147,19 +9197,18 @@ void purgePhantomFullscreenFlags().catch((e) => logger.error({ err: e }, "phanto
 async function autoSubmitOverdue() {
   const nowMs = Date.now();
   const overdue = db.data!.attempts.filter((a) => a.status === "in_progress" && nowMs > attemptDeadlineMs(a));
+  let failed = 0;
   for (const attempt of overdue) {
-    const answers = await answerStore.forAttempt(attempt.id);
-    const { passed, needsReview } = gradeAttempt(attempt, answers);
-    const reg = db.data!.registrations.find((r) => r.id === attempt.registrationId);
-    if (reg) reg.status = "submitted";
-    const cert = needsReview ? null : (passed ? issueCertificate(attempt) : null);
-    for (const ans of answers) await answerStore.upsert(ans);
-    await db.upsert("attempts", attempt);
-    if (reg) await db.upsert("registrations", reg);
-    if (cert) await db.upsert("certificates", cert);
-    logger.info({ attemptId: attempt.id }, "auto-submitted overdue attempt (hard close)");
+    try {
+      if (await finalizeAttempt(attempt, { overdue: true })) logger.info({ attemptId: attempt.id }, "auto-submitted overdue attempt (hard close)");
+    } catch (err) {
+      failed++;
+      logger.error({ err, attemptId: attempt.id }, "overdue attempt will be retried");
+    }
   }
+  if (failed) throw new Error(`Failed to auto-submit ${failed} attempts`);
 }
+
 function trackedSweep(jobName: string, run: () => Promise<unknown>, failLog: string) {
   const t0 = performance.now();
   return run()
@@ -9169,8 +9218,12 @@ function trackedSweep(jobName: string, run: () => Promise<unknown>, failLog: str
       logger.error({ err: String(e) }, failLog);
     });
 }
+let sweepingOverdue = false;
 const autoSubmitTimer = setInterval(() => {
-  void trackedSweep("autoSubmitOverdue", autoSubmitOverdue, "auto-submit sweep failed");
+  if (sweepingOverdue) return;
+  sweepingOverdue = true;
+  void trackedSweep("autoSubmitOverdue", autoSubmitOverdue, "auto-submit sweep failed")
+    .finally(() => { sweepingOverdue = false; });
 }, 60_000);
 autoSubmitTimer.unref?.();
 
@@ -9226,7 +9279,10 @@ const server = app.listen(PORT, () => {
 });
 
 // Graceful shutdown: stop accepting connections, flush timers, close the DB pool.
+let shuttingDown = false;
 async function shutdown(signal: string) {
+  if (shuttingDown) return;
+  shuttingDown = true;
   logger.info({ signal }, "shutting down");
   stopRetention();
   stopBackup();
@@ -9238,7 +9294,6 @@ async function shutdown(signal: string) {
   clearInterval(reportTimer); // was previously missing from this list — a pre-existing gap, fixed in passing
   clearInterval(maintenanceWindowTimer);
   clearInterval(sessionPruneTimer);
-  void releaseInstanceLock();
 
   // Both the graceful path (server.close()'s callback, once every open
   // connection has drained) and the hard-cap timeout below must close the
@@ -9251,7 +9306,10 @@ async function shutdown(signal: string) {
   const finish = async (exitCode: number) => {
     if (finished) return;
     finished = true;
-    try { await db.close(); } catch { /* ignore */ }
+    if (exitCode === 0 || db.backendKind() === "pglite") {
+      try { await db.close(); } catch { /* ignore */ }
+      await releaseInstanceLock();
+    }
     process.exit(exitCode);
   };
 
@@ -9259,6 +9317,7 @@ async function shutdown(signal: string) {
   // Hard cap so a hung connection can't block forever.
   setTimeout(() => void finish(1), 10_000).unref();
 }
+stopOnLockLoss = () => void shutdown("PostgreSQL instance lock lost");
 process.on("SIGTERM", () => void shutdown("SIGTERM"));
 process.on("SIGINT", () => void shutdown("SIGINT"));
 
