@@ -604,8 +604,10 @@ export function Session() {
               <button type="button" onClick={() => stepScale(1)} disabled={scaleIdx === TEXT_SCALES.length - 1} aria-label="Make text larger" title="Larger text"
                 className="rounded-r-xl px-2.5 py-2 text-base font-bold leading-none hover:bg-[var(--card-2)] disabled:opacity-40">A+</button>
             </div>
-            {/* Show enhanced offline indicator when offline or has unsynced data, otherwise simple SaveChip */}
-            {(offlineSync.status !== "online" || offlineSync.unsyncedCount > 0) ? (
+            {/* The detailed indicator only appears when the student needs to know something (offline, a failed sync, answers still
+                waiting). The routine background save after every answer ("syncing") stays on the quiet SaveChip, so the header
+                doesn't flash a blue "Syncing…" pill each time they answer. */}
+            {(offlineSync.status === "offline" || offlineSync.status === "error" || offlineSync.status === "pending") ? (
               <OfflineIndicator
                 status={offlineSync.status}
                 unsyncedCount={offlineSync.unsyncedCount}
