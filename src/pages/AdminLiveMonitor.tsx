@@ -49,11 +49,28 @@ export function AdminLiveMonitor() {
   const [mapExamId, setMapExamId] = useState<string | null>(null);
 
   useEffect(() => {
-    const load = () => api.get<{ sessions: Session[] }>("/admin/live").then((d) => setSessions(d.sessions)).catch(() => {});
-    load();
-    const poll = setInterval(() => { if (!document.hidden) load(); }, 6000); // every 6s, and not while this tab is in the background
-    const clock = setInterval(() => setTick((t) => t + 1), 1000); // tick countdowns
-    return () => { clearInterval(poll); clearInterval(clock); };
+    let stopped = false;
+    let poll: number;
+    let lastSnapshots = 0;
+    const load = async () => {
+      if (!document.hidden) {
+        const includeSnapshots = Date.now() - lastSnapshots >= 24_000;
+        try {
+          const d = await api.get<{ sessions: Session[] }>(includeSnapshots ? "/admin/live" : "/admin/live?snapshots=0");
+          if (stopped) return;
+          if (includeSnapshots) lastSnapshots = Date.now();
+          setSessions((previous) => {
+            if (includeSnapshots) return d.sessions;
+            const photos = new Map(previous?.map((s) => [s.attemptId, s.snapshot]));
+            return d.sessions.map((s) => ({ ...s, snapshot: photos.get(s.attemptId) ?? null }));
+          });
+        } catch { /* keep the previous data and retry */ }
+      }
+      if (!stopped) poll = window.setTimeout(load, 6000);
+    };
+    void load();
+    const clock = setInterval(() => setTick((t) => t + 1), 1000);
+    return () => { stopped = true; clearTimeout(poll); clearInterval(clock); };
   }, []);
 
   const view = useMemo(() => {

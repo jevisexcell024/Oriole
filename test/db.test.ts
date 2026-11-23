@@ -193,6 +193,27 @@ describe("answerStore (off-mirror, indexed by attempt)", () => {
   const mk = (id: string, attemptId: string, questionId: string, value: string) =>
     ({ id, attemptId, questionId, value, correct: null } as Parameters<typeof answerStore.upsert>[0]);
 
+  it("rolls back every grading batch when a later submission write fails", async () => {
+    const attemptId = "atomic-submission";
+    const rows = Array.from({ length: 51 }, (_, i) => mk(`atomic-${i}`, attemptId, `q${i}`, "A"));
+    await answerStore.upsert(rows[0]);
+    const graded = rows.map((answer) => ({ ...answer, correct: true, awardedPoints: 1 }));
+    await expect(db.transaction(async (tx) => {
+      await tx.upsertAnswers(null, graded);
+      throw new Error("submission interrupted");
+    })).rejects.toThrow("submission interrupted");
+    expect(await answerStore.forAttempt(attemptId)).toEqual([rows[0]]);
+
+    graded[50].value = "";
+    await db.transaction(async (tx) => {
+      await tx.upsertAnswers(null, graded);
+    });
+    const stored = await answerStore.forAttempt(attemptId);
+    expect(stored).toHaveLength(51);
+    expect(stored.every((answer) => answer.awardedPoints === 1)).toBe(true);
+    expect(await answerStore.answeredCounts([attemptId, "missing"])).toEqual(new Map([[attemptId, 50]]));
+  });
+
   it("upserts and reads answers per attempt", async () => {
     await answerStore.upsert(mk("an1", "att9", "q1", "A"));
     await answerStore.upsert(mk("an2", "att9", "q2", "B"));
