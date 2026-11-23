@@ -25,7 +25,35 @@ export function isNetworkFailure(e: unknown): boolean {
   return true; // fetch rejected (offline, DNS, timeout, aborted)
 }
 
+// Answers to a few "same for every page" questions (the sidebar's licence banner, the announcements bell). Each page builds its own
+// copy of the sidebar, so without this every click asked the server the same thing again. Any change we send (POST, PATCH, DELETE:
+// signing in or out included) forgets them all, and each one is forgotten after `maxAgeMs` anyway.
+const recent = new Map<string, { at: number; value: unknown }>();
+const inFlight = new Map<string, Promise<unknown>>();
+let writes = 0; // counts changes sent, so an answer that was already on its way when a change went out is not kept
+
+/** The answer `getRecent` already has for this path and is still fresh enough to use, or undefined. */
+export function peekRecent<T>(path: string, maxAgeMs = 60_000): T | undefined {
+  const hit = recent.get(path);
+  return hit && Date.now() - hit.at < maxAgeMs ? (hit.value as T) : undefined;
+}
+
+/** Like api.get, but reuses a recent answer (and shares one request between callers asking at the same moment). */
+export function getRecent<T>(path: string, maxAgeMs = 60_000): Promise<T> {
+  const hit = peekRecent<T>(path, maxAgeMs);
+  if (hit !== undefined) return Promise.resolve(hit);
+  const running = inFlight.get(path) as Promise<T> | undefined;
+  if (running) return running;
+  const startedAt = writes;
+  const p = request<T>(path)
+    .then((value) => { if (writes === startedAt) recent.set(path, { at: Date.now(), value }); return value; })
+    .finally(() => { if (inFlight.get(path) === p) inFlight.delete(path); });
+  inFlight.set(path, p);
+  return p;
+}
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  if (options.method && options.method !== "GET") { writes++; recent.clear(); inFlight.clear(); }
   const res = await fetch(`/api${path}`, {
     headers: { "Content-Type": "application/json" },
     credentials: "include",

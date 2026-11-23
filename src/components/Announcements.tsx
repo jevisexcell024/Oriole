@@ -1,6 +1,6 @@
 ﻿import { useEffect, useState } from "react";
 import { Bell, Megaphone, AlertTriangle, X } from "lucide-react";
-import { api } from "@/lib/api";
+import { getRecent, peekRecent } from "@/lib/api";
 import { clsx } from "clsx";
 
 export interface PortalAnnouncement {
@@ -17,9 +17,10 @@ const PRIORITY: Record<string, { dot: string; chip: string; label: string }> = {
 };
 
 function useAnnouncements() {
-  const [items, setItems] = useState<PortalAnnouncement[]>([]);
+  // Every page builds its own header, so reuse the last answer for a minute rather than asking again on every click.
+  const [items, setItems] = useState<PortalAnnouncement[]>(() => peekRecent<{ announcements: PortalAnnouncement[] }>("/announcements")?.announcements ?? []);
   useEffect(() => {
-    api.get<{ announcements: PortalAnnouncement[] }>("/announcements")
+    getRecent<{ announcements: PortalAnnouncement[] }>("/announcements")
       .then((d) => setItems(d.announcements)).catch(() => {});
   }, []);
   return items;

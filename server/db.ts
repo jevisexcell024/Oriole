@@ -349,6 +349,45 @@ export async function releaseInstanceLock() {
 // flushes race on the same rows. Chaining them makes write() atomic per process.
 let writeChain: Promise<void> = Promise.resolve();
 
+/** Most rows / most text one INSERT statement carries. A full flush used to send ONE statement PER ROW, and against a database on
+ *  another machine every statement is a network round trip, so saving a few thousand rows took many seconds. Batched, it takes a few. */
+const ROWS_PER_STATEMENT = 200;
+const BYTES_PER_STATEMENT = 4_000_000; // a row can carry a PDF or a large image, so size bounds a statement too
+
+/**
+ * Writes `items` into `table` (insert, or overwrite the row with the same id) in a few batched statements instead of one per row.
+ * If two items share an id the LAST one wins (a single statement may not touch the same row twice).
+ */
+async function upsertBatched(run: Tx["query"], table: string, idField: string, items: Record<string, unknown>[]): Promise<void> {
+  const byId = new Map<string, string>();
+  for (const item of items) byId.set(String(item[idField]), JSON.stringify(item));
+  let ids: string[] = [];
+  let docs: string[] = [];
+  let bytes = 0;
+  const flush = async () => {
+    if (!ids.length) return;
+    await run(
+      `insert into ${table}(id, doc) select i, d::jsonb from unnest($1::text[], $2::text[]) as u(i, d)
+       on conflict (id) do update set doc = excluded.doc`,
+      [ids, docs],
+    );
+    ids = []; docs = []; bytes = 0;
+  };
+  for (const [id, doc] of byId) {
+    ids.push(id); docs.push(doc); bytes += doc.length;
+    if (ids.length >= ROWS_PER_STATEMENT || bytes >= BYTES_PER_STATEMENT) await flush();
+  }
+  await flush();
+}
+
+/** Replaces one table's rows with the mirror's current rows (same order), as one transaction. */
+async function rewriteTable(tx: Tx, key: keyof Schema): Promise<void> {
+  const meta = TABLE_BY_KEY.get(key)!;
+  const rows = [...(db.data[key] as unknown as Record<string, unknown>[])];
+  await tx.query(`delete from ${meta.table}`);
+  await upsertBatched((sql, params) => tx.query(sql, params), meta.table, meta.idField, rows);
+}
+
 export const db: {
   data: Schema;
   read: () => Promise<void>;
@@ -366,7 +405,17 @@ export const db: {
    *  in-memory mirror. Update db.data yourself, and only AFTER this resolves
    *  successfully: mutating it inside `fn` (or before awaiting this call)
    *  would leave the in-memory mirror ahead of the database on a rollback. */
-  transaction: (fn: (tx: { upsert: <K extends keyof Schema>(key: K, item: Schema[K][number]) => Promise<void>; upsertAnswers: (tenantId: string | null, answers: Answer[]) => Promise<void> }) => Promise<void>) => Promise<void>;
+  transaction: (fn: (tx: {
+    upsert: <K extends keyof Schema>(key: K, item: Schema[K][number]) => Promise<void>;
+    /** Many rows of one table in a few batched statements (use instead of looping over `upsert`). */
+    upsertMany: <K extends keyof Schema>(key: K, items: Schema[K]) => Promise<void>;
+    removeMany: (key: keyof Schema, ids: string[]) => Promise<void>;
+    upsertAnswers: (tenantId: string | null, answers: Answer[]) => Promise<void>;
+  }) => Promise<void>) => Promise<void>;
+  /** Many rows of one table at once, in a few batched statements. Like `upsert`, the caller keeps db.data in sync. */
+  upsertMany: <K extends keyof Schema>(key: K, items: Schema[K]) => Promise<void>;
+  /** Rewrites ONE table from the in-memory mirror (e.g. after reordering its rows) — far cheaper than write(), which rewrites all of them. */
+  writeTable: (key: keyof Schema) => Promise<void>;
   remove: (key: keyof Schema, id: string) => Promise<void>;
   removeMany: (key: keyof Schema, ids: string[]) => Promise<void>;
   close: () => Promise<void>;
@@ -384,23 +433,22 @@ export const db: {
   async write() {
     // Serialize flushes (never interleave) and snapshot each table before
     // writing so a concurrent push can't mutate the array mid-iteration.
+    // Batched (see upsertBatched) and an upsert, not a plain insert, so a duplicate id can never crash the flush.
     const run = writeChain.then(() => be().transaction(async (tx) => {
-      for (const { key, table, idField } of TABLES) {
-        const rows = [...(db.data[key] as unknown as Record<string, unknown>[])];
-        await tx.query(`delete from ${table}`);
-        for (const item of rows) {
-          // Upsert (not plain insert) so a duplicate id can never crash the flush.
-          await tx.query(
-            `insert into ${table}(id, doc) values ($1, $2::jsonb)
-             on conflict (id) do update set doc = excluded.doc`,
-            [String(item[idField]), JSON.stringify(item)],
-          );
-        }
-      }
+      for (const { key } of TABLES) await rewriteTable(tx, key);
     }));
     // Keep the chain alive even if this flush throws (don't wedge later writes).
     writeChain = run.then(() => undefined, () => undefined);
     await run;
+  },
+  async writeTable(key) {
+    const run = writeChain.then(() => be().transaction((tx) => rewriteTable(tx, key)));
+    writeChain = run.then(() => undefined, () => undefined);
+    await run;
+  },
+  async upsertMany(key, items) {
+    const meta = TABLE_BY_KEY.get(key)!;
+    await upsertBatched((sql, params) => be().query(sql, params), meta.table, meta.idField, items as unknown as Record<string, unknown>[]);
   },
   // Targeted single-row write — O(1) regardless of dataset size. Used by hot paths
   // (answer saves, snapshots, proctor events) so one change touches one row, not the
@@ -445,6 +493,15 @@ export const db: {
              on conflict (id) do update set doc = excluded.doc`,
             [id, JSON.stringify(item)],
           );
+        },
+        async upsertMany(key, items) {
+          const meta = TABLE_BY_KEY.get(key)!;
+          await upsertBatched((sql, params) => tx.query(sql, params), meta.table, meta.idField, items as unknown as Record<string, unknown>[]);
+        },
+        async removeMany(key, ids) {
+          if (ids.length === 0) return;
+          const meta = TABLE_BY_KEY.get(key)!;
+          await tx.query(`delete from ${meta.table} where id = any($1::text[])`, [ids.map(String)]);
         },
       });
     });

@@ -10,7 +10,8 @@ import fs from "node:fs";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { createHmac, createHash, randomBytes } from "node:crypto";
-import { db, initDb, claimInstanceLock, releaseInstanceLock, hasInstanceConflict, snapshotStore, proctorStore, answerStore, auditStore, superAdminAuditStore, emailStore, geofenceStore, reliabilityStore, reliabilityRollupStore, mediaAssetStore, exportTenantData, deleteTenantData } from "./db.ts";
+import { mapLimit } from "./pool.ts";
+import { db, initDb, claimInstanceLock, releaseInstanceLock, hasInstanceConflict, snapshotStore, proctorStore, answerStore, auditStore, superAdminAuditStore, emailStore, geofenceStore, reliabilityStore, reliabilityRollupStore, mediaAssetStore, exportTenantData, deleteTenantData, type Schema } from "./db.ts";
 import { currentTenantId, tenantExams, getOrgSettings, effectiveBrandColor } from "./tenant.ts";
 import { sendMail, mailerStatus, verifySmtp, buildHtml, ctaButton, esc } from "./mailer.ts";
 import { microsoftConfig, beginMicrosoftSignIn, readSignInTxn, clearSignInTxn, exchangeMicrosoftCode, verifyMicrosoftIdToken, emailInDomains, pickSsoSchool } from "./sso.ts";
@@ -3920,16 +3921,23 @@ app.post("/api/admin/exams/:id/duplicate", requirePermission("exams.create"), as
   // Remap section ids so the copy is fully independent.
   const secMap = new Map<string, string>();
   clone.sections = (clone.sections ?? []).map((s) => { const nid = nanoid(6); secMap.set(s.id, nid); return { ...s, id: nid }; });
-  db.data!.exams.push(clone);
+  const clonedQuestions: Question[] = [];
   for (const q of db.data!.questions.filter((x) => x.examId === src.id)) {
     const cq: Question = JSON.parse(JSON.stringify(q));
     cq.id = nanoid(10);
     cq.examId = clone.id;
     cq.sectionId = q.sectionId ? (secMap.get(q.sectionId) ?? null) : null;
     cq.updatedAt = now();
-    db.data!.questions.push(cq);
+    clonedQuestions.push(cq);
   }
-  await db.write();
+  // Save just the new exam and its questions, all together or not at all (this used to rewrite every table in the database),
+  // and only then show them in the in-memory copy.
+  await db.transaction(async (tx) => {
+    await tx.upsert("exams", clone);
+    await tx.upsertMany("questions", clonedQuestions);
+  });
+  db.data!.exams.push(clone);
+  db.data!.questions.push(...clonedQuestions);
   await recordAudit(req, "exam.duplicated", `${src.title} → ${clone.title}`);
   res.json({ exam: clone });
 });
@@ -3987,13 +3995,15 @@ app.post("/api/admin/candidates", requirePermission("students.manage"), async (r
     programId: db.data!.programs.some((p) => p.id === b.programId && p.tenantId === tenantId) ? b.programId : undefined,
     mustChangePassword: true,
   };
-  db.data!.users.push(user);
-  await db.write();
+  await db.insert("users", user); // saves just this row, then adds it to the in-memory copy
   await autoPlaceInClasses(tenantId, [user]);
   await recordAudit(req, "candidate.created", `${user.name} <${user.email}>`);
   const setupUrl = `${env.appUrl}/setup-password?token=${passwordSetupToken(user.id)}`;
   const mail = setupLinkEmail(user.name, user.email, setupUrl);
-  await sendMail(user.email, mail.subject, mail.text, mail.html, tenantId ?? undefined);
+  // The account already exists: answer now and send the invitation in the background, instead of keeping the admin waiting on the
+  // mail server (a slow or failing one made this click take 10+ seconds). "Resend invite" is there if it doesn't arrive.
+  void sendMail(user.email, mail.subject, mail.text, mail.html, tenantId ?? undefined)
+    .catch((e) => logger.error({ err: e, email: user.email }, "invitation email failed"));
   res.json({ user: { id: user.id, name: user.name, email: user.email } });
 });
 
@@ -4118,7 +4128,7 @@ app.patch("/api/admin/candidates/:id/password", requirePermission("students.mana
   user.passwordHash = await bcrypt.hash(String(password), BCRYPT_COST);
   user.mustChangePassword = true;
   user.tokenVersion = (user.tokenVersion ?? 0) + 1; // revoke the candidate's existing sessions
-  await db.write();
+  await db.upsert("users", user);
   res.json({ ok: true });
 });
 
@@ -4127,17 +4137,27 @@ app.delete("/api/admin/candidates/:id", requirePermission("students.delete"), as
   const user = db.data!.users.find((u) => u.id === id && u.tenantId === currentTenantId(req) && u.role === "candidate");
   if (!user) return res.status(404).json({ error: "Candidate not found." });
   const attemptIds = db.data!.attempts.filter((a) => a.candidateId === id).map((a) => a.id);
+  const registrationIds = db.data!.registrations.filter((r) => r.candidateId === id).map((r) => r.id);
+  const certificateIds = db.data!.certificates.filter((c) => c.candidateId === id).map((c) => c.id);
   db.data!.users = db.data!.users.filter((u) => u.id !== id);
   db.data!.registrations = db.data!.registrations.filter((r) => r.candidateId !== id);
   db.data!.attempts = db.data!.attempts.filter((a) => a.candidateId !== id);
   db.data!.certificates = db.data!.certificates.filter((c) => c.candidateId !== id);
+  const changedClasses: typeof db.data.classes = [];
   for (const cls of db.data!.classes) {
-    if (cls.tenantId === user.tenantId && cls.memberIds.includes(id as string)) cls.memberIds = cls.memberIds.filter((m) => m !== id);
+    if (cls.tenantId === user.tenantId && cls.memberIds.includes(id as string)) { cls.memberIds = cls.memberIds.filter((m) => m !== id); changedClasses.push(cls); }
   }
   await answerStore.removeForAttempts(attemptIds);
   await proctorStore.removeForAttempts(attemptIds);
   await snapshotStore.removeForAttempts(attemptIds);
-  await db.write();
+  // Remove just this student's rows (and fix the classes they were in), all together — not a rewrite of the whole database.
+  await db.transaction(async (tx) => {
+    await tx.removeMany("users", [id as string]);
+    await tx.removeMany("registrations", registrationIds);
+    await tx.removeMany("attempts", attemptIds);
+    await tx.removeMany("certificates", certificateIds);
+    await tx.upsertMany("classes", changedClasses);
+  });
   res.json({ ok: true });
 });
 
@@ -4202,10 +4222,11 @@ app.delete("/api/admin/exams/:id/assignments/:candidateId", requirePermission("e
   // Don't unassign a candidate who already has an attempt (preserve their record).
   const hasAttempt = db.data!.attempts.some((a) => a.examId === id && a.candidateId === candidateId);
   if (hasAttempt) return res.status(409).json({ error: "Candidate already started this exam." });
+  const removedRegistrationIds = db.data!.registrations.filter((r) => r.examId === id && r.candidateId === candidateId).map((r) => r.id);
   db.data!.registrations = db.data!.registrations.filter(
     (r) => !(r.examId === id && r.candidateId === candidateId),
   );
-  await db.write();
+  await db.removeMany("registrations", removedRegistrationIds);
   res.json({ ok: true });
 });
 
@@ -4315,6 +4336,9 @@ app.delete("/api/admin/exams/:id", requirePermission("exams.delete"), async (req
   if (!exam) return res.status(404).json({ error: "Exam not found." });
   // Cascade: remove the exam and everything tied to it (no orphaned records).
   const attemptIds = db.data!.attempts.filter((a) => a.examId === examId).map((a) => a.id);
+  const questionIds = db.data!.questions.filter((q) => q.examId === examId).map((q) => q.id);
+  const registrationIds = db.data!.registrations.filter((r) => r.examId === examId).map((r) => r.id);
+  const certificateIds = db.data!.certificates.filter((c) => c.examId === examId).map((c) => c.id);
   db.data!.exams = db.data!.exams.filter((e) => e.id !== examId);
   db.data!.questions = db.data!.questions.filter((q) => q.examId !== examId);
   db.data!.registrations = db.data!.registrations.filter((r) => r.examId !== examId);
@@ -4323,7 +4347,14 @@ app.delete("/api/admin/exams/:id", requirePermission("exams.delete"), async (req
   await answerStore.removeForAttempts(attemptIds);
   await proctorStore.removeForAttempts(attemptIds);
   await snapshotStore.removeForAttempts(attemptIds);
-  await db.write();
+  // Remove just this exam's rows, all together — not a rewrite of the whole database.
+  await db.transaction(async (tx) => {
+    await tx.removeMany("exams", [exam.id]);
+    await tx.removeMany("questions", questionIds);
+    await tx.removeMany("registrations", registrationIds);
+    await tx.removeMany("attempts", attemptIds);
+    await tx.removeMany("certificates", certificateIds);
+  });
   await recordAudit(req, "exam.deleted", `Deleted exam ${examId}`);
   res.json({ ok: true });
 });
@@ -4348,6 +4379,7 @@ app.post("/api/admin/exams/:id/questions/import", requirePermission("exams.edit"
   if (!rows.length) return res.status(400).json({ error: "No questions to import." });
   const TYPES: Question["type"][] = ["mcq", "multi_select", "true_false", "short", "numeric", "essay", "code"];
   let created = 0;
+  const importedQuestions: Question[] = [];
   for (const r of rows.slice(0, 500)) {
     const prompt = String(r?.prompt ?? "").trim();
     if (!prompt) continue;
@@ -4366,10 +4398,12 @@ app.post("/api/admin/exams/:id/questions/import", requirePermission("exams.edit"
     if (type === "true_false") q.options = ["True", "False"];
     else if (options && (type === "mcq" || type === "multi_select")) q.options = options;
     if (typeof r?.correctAnswer === "string" && r.correctAnswer.trim()) q.correctAnswer = r.correctAnswer.trim();
-    db.data!.questions.push(q);
+    importedQuestions.push(q);
     created++;
   }
-  await db.write();
+  // Save only the new questions (batched), then show them in the in-memory copy — not a rewrite of every table.
+  await db.upsertMany("questions", importedQuestions);
+  db.data!.questions.push(...importedQuestions);
   await recordAudit(req, "questions.imported", `${created} into ${exam.title}`);
   res.json({ created });
 });
@@ -4389,10 +4423,10 @@ app.post("/api/admin/exams/:id/questions/clone", requirePermission("exams.edit")
     copy.examId = exam.id;
     copy.sectionId = null; // land in General — the author can re-file it
     copy.updatedAt = now();
-    db.data!.questions.push(copy);
     created.push(copy);
   }
-  await db.write();
+  await db.upsertMany("questions", created); // just the copies, batched
+  db.data!.questions.push(...created);
   await recordAudit(req, "questions.cloned", `${created.length} into ${exam.title}`);
   res.json({ created });
 });
@@ -4521,7 +4555,8 @@ app.post("/api/admin/exams/:id/questions/reorder", requirePermission("exams.edit
   }
   for (const q of mine) if (!orderedIds.includes(q.id)) reordered.push(q);
   db.data!.questions = [...others, ...reordered];
-  await db.write();
+  // The saved order is the order the rows were written in, so rewrite the questions table only (not all of them).
+  await db.writeTable("questions");
   res.json({ ok: true });
 });
 
@@ -4531,7 +4566,7 @@ app.post("/api/admin/exams/:id/publish", requirePermission("exams.publish"), asy
   const publish = req.body?.publish !== false;
   if (!publish) {
     exam.status = "draft";
-    await db.write();
+    await db.upsert("exams", exam);
     await recordAudit(req, "exam.unpublished", exam.title);
     return res.json({ exam });
   }
@@ -4614,7 +4649,7 @@ app.post("/api/admin/exams/:id/publish", requirePermission("exams.publish"), asy
   });
   if (errors.length) return res.status(400).json({ errors });
   exam.status = "published";
-  await db.write();
+  await db.upsert("exams", exam);
   await recordAudit(req, "exam.published", exam.title);
   dispatchWebhook(exam.tenantId ?? null, "exam.published", { examId: exam.id, title: exam.title, code: exam.code });
   res.json({ exam });
@@ -6197,13 +6232,14 @@ app.post("/api/admin/communication/send", requirePermission("communication.send"
 
   // Personalise simple {{name}} / {{email}} placeholders per recipient, then send.
   let delivered = 0, failed = 0;
-  for (const u of recipients) {
+  // A few at a time rather than one after another (see mapLimit).
+  await mapLimit(recipients, 5, async (u) => {
     const subj = String(subject).replace(/\{\{name\}\}/g, u.name).replace(/\{\{email\}\}/g, u.email);
     const text = String(body).replace(/\{\{name\}\}/g, u.name).replace(/\{\{email\}\}/g, u.email);
     const r = await sendMail(u.email, subj, text, undefined, tenantId ?? undefined);
     if (r.delivery === "sent") delivered++;
     else if (r.delivery === "failed") failed++;
-  }
+  });
   res.json({ ok: true, sent: recipients.length, delivered, failed, mailer: mailerStatus() });
 });
 
@@ -6271,11 +6307,12 @@ app.post("/api/admin/announcements", requirePermission("communication.send"), as
   // The email channel delivers immediately on send via the configured mailer.
   let emailedCount = 0;
   if (status === "sent" && chans.includes("email")) {
-    for (const u of audienceUsers(aud, tenantId)) {
-      if (!u.email) continue;
+    // A few at a time rather than one after another: with hundreds of students, one by one made this click take minutes.
+    const recipients = audienceUsers(aud, tenantId).filter((u) => u.email);
+    await mapLimit(recipients, 5, async (u) => {
       await sendMail(u.email, `[Announcement] ${title}`, message, undefined, tenantId ?? undefined);
       emailedCount++;
-    }
+    });
   }
 
   const ann = {
@@ -7416,12 +7453,14 @@ app.post("/api/admin/institution/:kind", requirePermission("org.manage"), async 
   if (key === "programs") { item.departmentId = b.departmentId || null; if (b.level) item.level = String(b.level); }
   if (key === "campuses" && b.location) item.location = String(b.location).trim();
   const arr = (db.data as unknown as Record<string, Record<string, unknown>[]>)[key];
+  const changed: Record<string, unknown>[] = []; // the other rows this one changes (a new "current" year un-marks the old one)
   if (key === "academicYears") {
     item.startDate = b.startDate || null; item.endDate = b.endDate || null; item.current = !!b.current;
-    if (item.current) arr.forEach((y) => { if (y.tenantId === tenantId) y.current = false; });
+    if (item.current) arr.forEach((y) => { if (y.tenantId === tenantId && y.current) { y.current = false; changed.push(y); } });
   }
   arr.push(item);
-  await db.write();
+  // Save just the new row (and any year it un-marked) — not a rewrite of every table.
+  await db.upsertMany(key as keyof Schema, [item, ...changed] as never);
   await recordAudit(req, `institution.${req.params.kind}.added`, name);
   res.json({ item });
 });
@@ -7431,8 +7470,9 @@ app.delete("/api/admin/institution/:kind/:id", requirePermission("org.manage"), 
   if (!key) return res.status(404).json({ error: "Unknown type." });
   const tenantId = currentTenantId(req);
   const store = db.data as unknown as Record<string, { id: string; tenantId?: string }[]>;
+  const removedIds = store[key].filter((x) => x.id === req.params.id && x.tenantId === tenantId).map((x) => x.id);
   store[key] = store[key].filter((x) => !(x.id === req.params.id && x.tenantId === tenantId));
-  await db.write();
+  await db.removeMany(key as keyof Schema, removedIds);
   res.json({ ok: true });
 });
 
@@ -8573,14 +8613,24 @@ app.delete("/api/admin/books/:id", requirePermission("library.manage"), async (r
   const id = String(req.params.id);
   const book = db.data!.books.find((b) => b.id === id && b.tenantId === currentTenantId(req));
   if (!book) return res.status(404).json({ error: "Book not found." });
+  const related = {
+    readingProgress: db.data!.readingProgress.filter((p) => p.bookId === id).map((p) => p.id),
+    resourceVersions: db.data!.resourceVersions.filter((v) => v.bookId === id).map((v) => v.id),
+    resourceBookmarks: db.data!.resourceBookmarks.filter((b) => b.bookId === id).map((b) => b.id),
+    resourceRatings: db.data!.resourceRatings.filter((r) => r.bookId === id).map((r) => r.id),
+    resourceDownloadLogs: db.data!.resourceDownloadLogs.filter((d) => d.bookId === id).map((d) => d.id),
+  };
   db.data!.books = db.data!.books.filter((b) => b.id !== id);
   db.data!.readingProgress = db.data!.readingProgress.filter((p) => p.bookId !== id);
   db.data!.resourceVersions = db.data!.resourceVersions.filter((v) => v.bookId !== id);
   db.data!.resourceBookmarks = db.data!.resourceBookmarks.filter((b) => b.bookId !== id);
   db.data!.resourceRatings = db.data!.resourceRatings.filter((r) => r.bookId !== id);
   db.data!.resourceDownloadLogs = db.data!.resourceDownloadLogs.filter((d) => d.bookId !== id);
-  await db.remove("books", id);
-  await db.write();
+  // Remove just this book's rows, all together — not a rewrite of the whole database.
+  await db.transaction(async (tx) => {
+    await tx.removeMany("books", [id]);
+    for (const [table, ids] of Object.entries(related)) await tx.removeMany(table as keyof Schema, ids);
+  });
   await recordAudit(req, "book.deleted", book ? book.title : `Deleted book ${id}`);
   res.json({ ok: true });
 });

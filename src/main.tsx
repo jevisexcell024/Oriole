@@ -9,6 +9,7 @@ import { ThemeProvider } from "@/lib/theme";
 import { I18nProvider } from "@/lib/i18n";
 import { IdleLogout } from "@/components/IdleLogout";
 import { DeliveryRunner } from "@/components/DeliveryRunner";
+import { PrefetchPages } from "@/components/PrefetchPages";
 import { useMaintenanceMessage } from "@/lib/maintenance";
 import { MaintenancePage } from "@/pages/MaintenancePage";
 import { Login } from "@/pages/Login";
@@ -142,6 +143,7 @@ function App() {
     <AuthProvider>
       <IdleLogout />
       <DeliveryRunner />
+      <PrefetchPages />
       <Suspense fallback={<RouteFallback />}>
       <Routes>
         <Route path="/login" element={<Login />} />

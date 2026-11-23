@@ -88,6 +88,70 @@ describe("storage layer", () => {
   });
 });
 
+// Saving used to send one statement per row, and many admin clicks rewrote EVERY table (so a click could take many seconds against
+// a database on another machine). These cover the batched writer and the targeted multi-row calls that replaced those rewrites.
+describe("batched and targeted writes", () => {
+  type Q = typeof db.data.questions[number];
+  const mkQ = (id: string, examId: string, prompt = "p"): Q => ({ id, examId, type: "mcq", prompt, points: 1 } as unknown as Q);
+  const reload = async () => { db.data.questions = []; await db.read(); };
+  const mine = () => db.data.questions.filter((q) => q.examId === "batch-exam");
+  const cleanUp = async () => { const ids = mine().map((q) => q.id); db.data.questions = db.data.questions.filter((q) => q.examId !== "batch-exam"); await db.removeMany("questions", ids); };
+
+  it("write() saves every row, in order, across several statements, and the last of two rows with the same id wins", async () => {
+    const rows = Array.from({ length: 450 }, (_, i) => mkQ(`bq${String(i).padStart(3, "0")}`, "batch-exam", `prompt ${i}`));
+    rows.push(mkQ("bq007", "batch-exam", "prompt 7 (again)")); // a duplicate id must not crash the flush
+    db.data.questions.push(...rows);
+    await db.write();
+    await reload();
+    const got = mine();
+    expect(got).toHaveLength(450);
+    expect(got.map((q) => q.id)).toEqual(rows.slice(0, 450).map((q) => q.id)); // order kept
+    expect(got.find((q) => q.id === "bq007")?.prompt).toBe("prompt 7 (again)");
+    await cleanUp();
+  }, 30000);
+
+  it("writeTable() rewrites only that table, with the new order", async () => {
+    db.data.questions.push(mkQ("o1", "batch-exam"), mkQ("o2", "batch-exam"), mkQ("o3", "batch-exam"));
+    await db.writeTable("questions");
+    db.data.questions = [...db.data.questions.filter((q) => q.examId !== "batch-exam"), ...["o3", "o1", "o2"].map((id) => db.data.questions.find((q) => q.id === id)!)];
+    await db.writeTable("questions");
+    await reload();
+    expect(mine().map((q) => q.id)).toEqual(["o3", "o1", "o2"]);
+    await cleanUp();
+  });
+
+  it("upsertMany() saves and overwrites many rows at once, and splits very large rows over several statements", async () => {
+    const big = "x".repeat(2_500_000); // two of these are over the per-statement size limit
+    await db.upsertMany("questions", [mkQ("m1", "batch-exam", big), mkQ("m2", "batch-exam", big), mkQ("m3", "batch-exam", "small")]);
+    await db.upsertMany("questions", [mkQ("m3", "batch-exam", "small, edited")]);
+    await reload();
+    expect(mine().map((q) => q.id).sort()).toEqual(["m1", "m2", "m3"]);
+    expect(mine().find((q) => q.id === "m3")?.prompt).toBe("small, edited");
+    expect(mine().find((q) => q.id === "m1")?.prompt.length).toBe(2_500_000);
+    await cleanUp();
+  }, 30000);
+
+  it("a transaction's upsertMany/removeMany all happen, or none do", async () => {
+    await db.upsertMany("questions", [mkQ("t1", "batch-exam"), mkQ("t2", "batch-exam")]);
+    await expect(db.transaction(async (tx) => {
+      await tx.upsertMany("questions", [mkQ("t3", "batch-exam"), mkQ("t4", "batch-exam")]);
+      await tx.removeMany("questions", ["t1"]);
+      throw new Error("interrupted");
+    })).rejects.toThrow("interrupted");
+    await reload();
+    expect(mine().map((q) => q.id).sort()).toEqual(["t1", "t2"]); // nothing from the failed transaction stuck
+
+    await db.transaction(async (tx) => {
+      await tx.upsertMany("questions", [mkQ("t3", "batch-exam")]);
+      await tx.removeMany("questions", ["t1"]);
+      await tx.removeMany("questions", []); // nothing to remove is fine
+    });
+    await reload();
+    expect(mine().map((q) => q.id).sort()).toEqual(["t2", "t3"]);
+    await cleanUp();
+  });
+});
+
 describe("snapshotStore (off-mirror, indexed by attempt)", () => {
   const mk = (n: number, at: string) => ({ id: `s${n}`, attemptId: "att1", at, dataUrl: `frame${n}` });
 

@@ -6,7 +6,7 @@ import { useT } from "@/lib/i18n";
 import { can, type Cap } from "@/lib/roles";
 import { AppNav } from "@/components/nav/AppNav";
 import { capitalize, type NavItem as SidebarItem, type NavSection } from "@/lib/nav";
-import { api } from "@/lib/api";
+import { getRecent, peekRecent } from "@/lib/api";
 import { clsx } from "clsx";
 
 type NavItem = { to: string; labelKey: string; icon: typeof BookOpen; cap: Cap; badge?: boolean };
@@ -102,9 +102,11 @@ export function AdminShell({ children }: { children: ReactNode; wide?: boolean }
   const navigate = useNavigate();
   const [endingImp, setEndingImp] = useState(false);
   // Real trial status for this school — powers the trial banner below.
-  // Fetched once per shell mount; null while loading or for a non-trial school.
-  const [license, setLicense] = useState<{ licenseStatus: string | null; planName: string | null; daysLeft: number | null } | null>(null);
-  useEffect(() => { api.get<{ licenseStatus: string | null; planName: string | null; daysLeft: number | null }>("/my/license-status").then(setLicense).catch(() => {}); }, []);
+  // null while loading or for a non-trial school. Every page builds its own copy of this shell, so the answer is reused for a minute
+  // instead of being asked for again on every click (and the banner is there straight away, not after a wait).
+  type License = { licenseStatus: string | null; planName: string | null; daysLeft: number | null };
+  const [license, setLicense] = useState<License | null>(() => peekRecent<License>("/my/license-status") ?? null);
+  useEffect(() => { getRecent<License>("/my/license-status").then(setLicense).catch(() => {}); }, []);
 
   // Only the pages this person's role may open.
   const role = user?.role;
