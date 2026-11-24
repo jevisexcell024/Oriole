@@ -8,7 +8,7 @@
  * that takes a deliberate action (copying, pasting, screenshots, blocked shortcuts) is never covered. The exam page and the
  * server both apply this, so a browser still running an older copy of the page is covered too.
  */
-export const START_GRACE_MS = 15_000;
+export const START_GRACE_MS = 5_000;
 /** While the browser's camera-permission prompt is still open the window stays open, up to this long. */
 export const START_HOLD_MAX_MS = 60_000;
 
