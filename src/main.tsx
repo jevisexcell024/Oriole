@@ -130,6 +130,15 @@ function Protected({ children, cap, staff }: { children: ReactNode; cap?: Cap; s
   return <>{children}</>;
 }
 
+/** The plain address ("/") and any address that does not exist. Someone who is signed out always lands on the student portal page;
+ *  someone signed in goes to their own home. Stated here, rather than left to a chain of redirects through /dashboard, so that the
+ *  site always opens on the portal page. (Staff reach their own sign-in page at /login.) */
+function Home() {
+  const { user, loading } = useAuth();
+  if (loading) return <RouteFallback />;
+  return <Navigate to={user ? landingFor(user.role) : "/portal"} replace />;
+}
+
 function App() {
   const location = useLocation();
   const maintenanceMessage = useMaintenanceMessage();
@@ -215,7 +224,8 @@ function App() {
         <Route path="/admin/account" element={<Protected staff><AdminAccount /></Protected>} />
         <Route path="/admin/team" element={<Protected cap="org"><AdminTeam /></Protected>} />
         <Route path="/admin/roles" element={<Protected cap="org"><AdminRoles /></Protected>} />
-        <Route path="*" element={<Navigate to="/dashboard" replace />} />
+        <Route path="/" element={<Home />} />
+        <Route path="*" element={<Home />} />
       </Routes>
       </Suspense>
     </AuthProvider>
