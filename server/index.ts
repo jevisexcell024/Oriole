@@ -85,18 +85,15 @@ function flaggedCount(events: ProctorEvent[]): number {
   return events.filter((e) => e.severity !== "info").length;
 }
 
-/**
- * Retroactively drop the historical "Fullscreen Exit" false positive. Before the
- * submit-time guard existed, the app recorded a fullscreen_exit when it called
- * exitFullscreen() as part of finishing the exam. Any fullscreen_exit logged at
- * (or within ~2s before) the attempt's submit time is that teardown artefact —
- * not a real mid-exam exit — so it's stripped from scoring and display for
- * already-submitted attempts. New attempts never record it (client + server guards).
- */
+/** Only unmarked historical rows are subject to the old teardown heuristic. */
+function isLegacyTeardownFlag(event: ProctorEvent, cutoff: number): boolean {
+  return event.type === "fullscreen_exit" && !event.recordedDuringAttempt && new Date(event.at).getTime() >= cutoff;
+}
+
 function cleanEvents(events: ProctorEvent[], submittedAt?: string | null): ProctorEvent[] {
   if (!submittedAt) return events;
   const cutoff = new Date(submittedAt).getTime() - 2000;
-  return events.filter((e) => !(e.type === "fullscreen_exit" && new Date(e.at).getTime() >= cutoff));
+  return events.filter((event) => !isLegacyTeardownFlag(event, cutoff));
 }
 
 /** Live integrity score: 100 minus weighted deductions for logged violations. */
@@ -2788,7 +2785,7 @@ app.post("/api/code/run", requireAuth, async (req, res) => {
   }
 });
 
-app.get("/api/attempts/:id", requireAuth, async (req, res) => {
+app.get("/api/attempts/:id", requireAuth, async (req, res, next) => {
   const user = currentUser(req)!;
   const attempt = db.data!.attempts.find((a) => a.id === req.params.id && a.candidateId === user.id);
   if (!attempt) return res.status(404).json({ error: "Attempt not found." });
@@ -2798,7 +2795,10 @@ app.get("/api/attempts/:id", requireAuth, async (req, res) => {
   const questions = servedPublicQuestions(attempt);
   const answers = (await answerStore.forAttempt(attempt.id))
     .map((a) => ({ questionId: a.questionId, value: a.value }));
-  res.json({ attempt, exam, questions, answers, deadlineAt: new Date(attemptDeadlineMs(attempt)).toISOString(), serverNow: now(), codeRunner: codeRunnerEnabled() });
+  const events = exam.proctored ? await proctorStore.forAttempt(attempt.id).catch((error) => { next(error); return null; }) : [];
+  if (!events) return;
+  const visibleEvents = cleanEvents(events, attempt.submittedAt);
+  res.json({ attempt, exam, questions, answers, flagCount: flaggedCount(visibleEvents), integrity: scoreOf(visibleEvents), deadlineAt: new Date(attemptDeadlineMs(attempt)).toISOString(), serverNow: now(), codeRunner: codeRunnerEnabled() });
 });
 
 // Lightweight control channel the candidate's exam polls for live proctor actions.
@@ -3021,54 +3021,48 @@ app.post("/api/attempts/:id/answer", requireAuth, async (req, res, next) => {
   }).catch(next);
 });
 
-app.post("/api/attempts/:id/proctor-event", requireAuth, async (req, res) => {
+app.post("/api/attempts/:id/proctor-event", requireAuth, async (req, res, next) => {
   const user = currentUser(req)!;
   const attempt = db.data!.attempts.find((a) => a.id === req.params.id && a.candidateId === user.id);
   if (!attempt) return res.status(404).json({ error: "Attempt not found." });
-  // Once the attempt is submitted the exam is over — ignore any late flags. This
-  // stops teardown artefacts (e.g. the app's own exitFullscreen on submit, or a
-  // beacon that arrives after finishing) from being recorded as violations.
-  if (attempt.status === "submitted") return res.json({ ok: true, ignored: "submitted" });
-  const { type, severity, message } = req.body ?? {};
-  // This payload is candidate-controlled, so validate it against the known event
-  // vocabulary: an unrecognised `type` is rejected (a tampered client can't inject
-  // arbitrary strings into the proctoring timeline), the severity is clamped to the
-  // known set (an unknown value would score as 0 and could hide a real flag), and
-  // the free-text message is length-capped so it can't bloat stored data.
-  if (!(PROCTOR_EVENT_TYPES as readonly string[]).includes(type)) {
-    return res.status(400).json({ error: "Unknown event type." });
-  }
-  const onBreak = inEventGrace(attempt);
-  const safeSeverity: ProctorEvent["severity"] =
-    onBreak ? "info" : severity === "warning" || severity === "high" ? severity : "info";
-  const event: ProctorEvent = {
-    id: nanoid(10),
-    attemptId: attempt.id,
-    type,
-    severity: safeSeverity,
-    message: (onBreak ? "[during a rest break / just after] " : "") + String(message ?? "").slice(0, 500),
-    at: now(),
-  };
-  await proctorStore.add(event);
+  return withAttemptWrite(attempt.id, async () => {
+    // Order the flag with submission so a confirmed exit is always an in-exam event.
+    if (attempt.status === "submitted") {
+      return res.json({ ok: true, ignored: "submitted", autoSubmitted: !!attempt.terminated, terminationReason: attempt.terminationReason });
+    }
+    const { type, severity, message } = req.body ?? {};
+    if (!(PROCTOR_EVENT_TYPES as readonly string[]).includes(type)) {
+      return res.status(400).json({ error: "Unknown event type." });
+    }
+    const onBreak = inEventGrace(attempt);
+    const safeSeverity: ProctorEvent["severity"] =
+      onBreak ? "info" : severity === "warning" || severity === "high" ? severity : "info";
+    const event: ProctorEvent = {
+      id: nanoid(10),
+      attemptId: attempt.id,
+      type,
+      severity: safeSeverity,
+      message: (onBreak ? "[during a rest break / just after] " : "") + String(message ?? "").slice(0, 500),
+      at: now(),
+      ...(type === "fullscreen_exit" ? { recordedDuringAttempt: true } : {}),
+    };
+    await proctorStore.add(event);
+    if (event.severity === "info") return res.json({ ok: true, counted: false });
 
-  // Server-side violation enforcement — independent of the client's own
-  // escalation (which a tampered client could skip). For proctored exams, once
-  // the recorded flags reach the exam's configured limit, end the exam here so
-  // it can't be bypassed in the browser. Mirrors the client threshold exactly.
-  const exam = db.data!.exams.find((e) => e.id === attempt.examId);
-  if (exam?.proctored && event.severity !== "info") {
-    const limit = exam.lockdown?.violationLimit ?? 0;
-    const flags = flaggedCount(cleanEvents(await proctorStore.forAttempt(attempt.id), attempt.submittedAt));
-    const threshold = limit <= 0 ? 1 : limit; // limit 0 = zero tolerance (first flag ends it)
-    if (flags >= threshold) {
+    const events = await proctorStore.forAttempt(attempt.id);
+    const flags = flaggedCount(events);
+    const summary = { ok: true, counted: true, flagCount: flags, integrity: scoreOf(events) };
+    const exam = db.data!.exams.find((e) => e.id === attempt.examId);
+    const limit = exam?.lockdown?.violationLimit ?? 0;
+    if (exam?.proctored && flags >= Math.max(1, limit)) {
       const reason = limit <= 0
         ? "Auto-submitted: zero-tolerance integrity policy — a violation was detected."
         : `Auto-submitted: reached the integrity-violation limit (${flags}/${limit}).`;
-      await forceSubmitAttempt(attempt, reason);
-      return res.json({ ok: true, autoSubmitted: true });
+      await finalizeAttemptInQueue(attempt, { reason });
+      return res.json({ ...summary, autoSubmitted: true, terminationReason: reason });
     }
-  }
-  res.json({ ok: true });
+    res.json(summary);
+  }).catch(next);
 });
 
 /** Per-attempt snapshot upload counter (see the trim note in the handler below). */
@@ -3459,34 +3453,36 @@ function inEventGrace(a: Attempt): boolean {
  * Manual, forced, and overdue submissions go through the same per-attempt queue.
  */
 async function finalizeAttempt(a: Attempt, options: { reason?: string; overdue?: boolean } = {}) {
-  return withAttemptWrite(a.id, async () => {
-    if (a.status === "submitted" || (options.overdue && (a.status !== "in_progress" || Date.now() <= attemptDeadlineMs(a)))) return null;
+  return withAttemptWrite(a.id, () => finalizeAttemptInQueue(a, options));
+}
 
-    const staged = { ...a };
-    if (options.reason) {
-      staged.paused = false;
-      staged.pausedAt = null;
-      staged.terminated = true;
-      staged.terminationReason = options.reason;
-    }
-    const answers = await answerStore.forAttempt(a.id);
-    const { score, passed, needsReview } = gradeAttempt(staged, answers);
-    const reg = db.data!.registrations.find((r) => r.id === a.registrationId);
-    const certificate = !needsReview && passed ? buildCertificate(staged) : null;
-    await db.transaction(async (tx) => {
-      await tx.upsertAnswers(staged.tenantId ?? null, answers);
-      await tx.upsert("attempts", staged);
-      if (reg) await tx.upsert("registrations", { ...reg, status: "submitted" });
-      if (certificate) await tx.upsert("certificates", certificate);
-    });
+async function finalizeAttemptInQueue(a: Attempt, options: { reason?: string; overdue?: boolean }) {
+  if (a.status === "submitted" || (options.overdue && (a.status !== "in_progress" || Date.now() <= attemptDeadlineMs(a)))) return null;
 
-    Object.assign(a, staged);
-    if (reg) reg.status = "submitted";
-    dispatchWebhook(a.tenantId ?? null, "attempt.submitted", { attemptId: a.id, examId: a.examId, candidateId: a.candidateId, score, passed, gradingStatus: a.gradingStatus });
-    if (certificate) publishCertificate(certificate);
-    if (!options.overdue && !needsReview) void notifyResultReleased(a);
-    return { attempt: a, certificate, pendingReview: needsReview };
+  const staged = { ...a };
+  if (options.reason) {
+    staged.paused = false;
+    staged.pausedAt = null;
+    staged.terminated = true;
+    staged.terminationReason = options.reason;
+  }
+  const answers = await answerStore.forAttempt(a.id);
+  const { score, passed, needsReview } = gradeAttempt(staged, answers);
+  const reg = db.data!.registrations.find((r) => r.id === a.registrationId);
+  const certificate = !needsReview && passed ? buildCertificate(staged) : null;
+  await db.transaction(async (tx) => {
+    await tx.upsertAnswers(staged.tenantId ?? null, answers);
+    await tx.upsert("attempts", staged);
+    if (reg) await tx.upsert("registrations", { ...reg, status: "submitted" });
+    if (certificate) await tx.upsert("certificates", certificate);
   });
+
+  Object.assign(a, staged);
+  if (reg) reg.status = "submitted";
+  dispatchWebhook(a.tenantId ?? null, "attempt.submitted", { attemptId: a.id, examId: a.examId, candidateId: a.candidateId, score, passed, gradingStatus: a.gradingStatus });
+  if (certificate) publishCertificate(certificate);
+  if (!options.overdue && !needsReview) void notifyResultReleased(a);
+  return { attempt: a, certificate, pendingReview: needsReview };
 }
 
 async function forceSubmitAttempt(a: Attempt, reason: string): Promise<boolean> {
@@ -9182,7 +9178,7 @@ async function purgePhantomFullscreenFlags() {
   for (const a of submitted) {
     const cutoff = new Date(a.submittedAt!).getTime() - 2000;
     for (const e of evMap.get(a.id) ?? []) {
-      if (e.type === "fullscreen_exit" && new Date(e.at).getTime() >= cutoff) ids.push(e.id);
+      if (isLegacyTeardownFlag(e, cutoff)) ids.push(e.id);
     }
   }
   if (ids.length) {
