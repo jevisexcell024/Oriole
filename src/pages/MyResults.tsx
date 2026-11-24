@@ -3,7 +3,7 @@ import { Link } from "react-router-dom";
 import { CheckCircle2, XCircle, Hourglass, BarChart3, ChevronRight } from "lucide-react";
 import { Shell } from "@/components/Shell";
 import { TableSkeleton, EmptyState, ErrorBanner } from "@/components/ui";
-import { api } from "@/lib/api";
+import { getSwr } from "@/lib/api";
 import { PageHeader } from "@/components/PageHeader";
 import { useT } from "@/lib/i18n";
 import { clsx } from "clsx";
@@ -20,7 +20,7 @@ export function MyResults() {
   const t = useT();
   const [results, setResults] = useState<Result[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  useEffect(() => { api.get<{ results: Result[] }>("/my/results").then((d) => setResults(d.results)).catch((e) => setError(e.message)); }, []);
+  useEffect(() => { getSwr<{ results: Result[] }>("/my/results", (d) => setResults(d.results)).catch((e) => setError(e.message)); }, []);
 
   return (
     <Shell>

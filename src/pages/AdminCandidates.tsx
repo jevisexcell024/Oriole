@@ -8,7 +8,7 @@ import {
 import { AdminShell } from "@/components/AdminShell";
 import { PageHeader } from "@/components/PageHeader";
 import { TableSkeleton, EmptyState, Modal, ErrorBanner } from "@/components/ui";
-import { api } from "@/lib/api";
+import { api, getSwr } from "@/lib/api";
 import { csvCell } from "@shared/csvSafe";
 import { IMPORT_ACCEPT, parseStudentFile, type ImportRow } from "@/lib/importTable";
 import { useT } from "@/lib/i18n";
@@ -49,7 +49,7 @@ export function AdminCandidates() {
   const [deleting, setDeleting] = useState<Student | null>(null);
   const [resending, setResending] = useState<Student | null>(null);
 
-  const load = () => api.get<{ students: Student[] }>("/admin/students").then((d) => setRows(d.students)).catch((e) => setError(e.message));
+  const load = () => getSwr<{ students: Student[] }>("/admin/students", (d) => setRows(d.students)).catch((e) => setError(e.message));
   useEffect(() => {
     load();
     api.get<{ departments: OrgOpt[]; programs: OrgOpt[] }>("/admin/institution").then((d) => { setDepartments(d.departments); setPrograms(d.programs); }).catch(() => {});

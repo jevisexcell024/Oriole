@@ -6,7 +6,7 @@ import {
 } from "lucide-react";
 import { AdminShell } from "@/components/AdminShell";
 import { SegmentDonut } from "@/components/Charts";
-import { api } from "@/lib/api";
+import { api, getSwr } from "@/lib/api";
 import { useT, type TFn } from "@/lib/i18n";
 import type { Exam } from "@shared/types";
 import { ContentSkeleton } from "@/components/Skeletons";
@@ -79,7 +79,7 @@ export function AdminExams() {
   const [confirm, setConfirm] = useState<ExamRow | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  const load = () => api.get<Overview>("/admin/exams-overview").then(setData).catch(() => setData(null));
+  const load = () => getSwr<Overview>("/admin/exams-overview", setData).catch(() => setData(null));
   useEffect(() => { load(); }, []);
 
   const create = async () => {

@@ -11,6 +11,8 @@ import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { createHmac, createHash, randomBytes } from "node:crypto";
 import { mapLimit } from "./pool.ts";
+import { groupBy, newestFirst } from "./group.ts";
+import { createTtlCache } from "./ttlCache.ts";
 import { db, initDb, claimInstanceLock, releaseInstanceLock, hasInstanceConflict, snapshotStore, proctorStore, answerStore, auditStore, superAdminAuditStore, emailStore, geofenceStore, reliabilityStore, reliabilityRollupStore, mediaAssetStore, exportTenantData, deleteTenantData, type Schema } from "./db.ts";
 import { currentTenantId, tenantExams, getOrgSettings, effectiveBrandColor } from "./tenant.ts";
 import { sendMail, mailerStatus, verifySmtp, buildHtml, ctaButton, esc } from "./mailer.ts";
@@ -5678,12 +5680,24 @@ app.post("/api/admin/attempts/:id/terminate", requirePermission("monitor.control
 // "Bloom taxonomy" concept exists in this app's data model, so those mockup
 // sections were mapped onto the closest real equivalents instead — see
 // CHANGELOG.md for the mapping notes).
+// A school's analytics summary is history (totals over months of results) and takes a noticeable share of a second to work out on a
+// big school, so it is reused for 45 seconds — opening the page again, or several staff opening it, costs nothing.
+const analyticsCache = createTtlCache<unknown>(45_000);
 app.get("/api/admin/analytics-overview", requirePermission("results.view"), async (req, res) => {
   const tenantId = currentTenantId(req);
+  const cachedAnalytics = analyticsCache.get(tenantId ?? "");
+  if (cachedAnalytics) return res.json(cachedAnalytics);
   const d = db.data!;
+  // Looked up by id from these tables, not searched for one row at a time: with thousands of attempts the searching alone kept the
+  // server busy for over a tenth of a second.
+  const examsById = new Map(d.exams.map((e) => [e.id, e]));
+  const usersById = new Map(d.users.map((u) => [u.id, u]));
+  const questionsById = new Map(d.questions.map((q) => [q.id, q]));
+  const departmentsById = new Map(d.departments.map((x) => [x.id, x]));
+  const examById = (id: string) => examsById.get(id);
   const submitted = d.attempts.filter((a) => a.status === "submitted" && a.tenantId === tenantId && !examById(a.examId)?.practice);
   const avg = (xs: number[]) => (xs.length ? Math.round(xs.reduce((p, c) => p + c, 0) / xs.length) : 0);
-  const nameOf = (id: string) => d.users.find((u) => u.id === id)?.name ?? "Candidate";
+  const nameOf = (id: string) => usersById.get(id)?.name ?? "Candidate";
   const scores = submitted.map((a) => a.score ?? 0);
   const subjectOf = (examId: string) => examById(examId)?.subject?.trim() || "General";
 
@@ -5715,7 +5729,7 @@ app.get("/api/admin/analytics-overview", requirePermission("results.view"), asyn
   const completionRate = confirmedRegs.length ? Math.round((confirmedRegs.filter((r) => r.status === "submitted").length / confirmedRegs.length) * 100) : 0;
 
   const liveAttempts = d.attempts.filter((a) => a.status === "in_progress" && a.tenantId === tenantId);
-  const recentForIntegrity = [...submitted].sort((a, b) => (b.submittedAt ?? "").localeCompare(a.submittedAt ?? "")).slice(0, 300);
+  const recentForIntegrity = [...submitted].sort((a, b) => newestFirst(a.submittedAt, b.submittedAt)).slice(0, 300);
   const integrityEvMap = await proctorStore.forAttempts([...recentForIntegrity.map((a) => a.id), ...liveAttempts.map((a) => a.id)]);
   const cheatingDetected = [...integrityEvMap.values()].filter((evs) => evs.some((e) => e.severity !== "info")).length;
   const integrityDenom = recentForIntegrity.length + liveAttempts.length;
@@ -5752,14 +5766,14 @@ app.get("/api/admin/analytics-overview", requirePermission("results.view"), asyn
   }).sort((a, b) => b.attempts - a.attempts).slice(0, 6);
 
   // ---- Row 2C: question-type accuracy (institution-wide, top 4 types by volume) ----
-  const recentForQ = [...submitted].sort((a, b) => (b.submittedAt ?? "").localeCompare(a.submittedAt ?? "")).slice(0, 300);
+  const recentForQ = [...submitted].sort((a, b) => newestFirst(a.submittedAt, b.submittedAt)).slice(0, 300);
   const ansMap = await answerStore.forAttempts(recentForQ.map((a) => a.id));
   const typeStat = new Map<string, { c: number; t: number }>();
+  const recentIds = new Set(recentForQ.map((a) => a.id));
   for (const [attemptId, arr] of ansMap) {
-    const attempt = recentForQ.find((a) => a.id === attemptId);
-    if (!attempt) continue;
+    if (!recentIds.has(attemptId)) continue;
     for (const an of arr) {
-      const q = d.questions.find((x) => x.id === an.questionId);
+      const q = questionsById.get(an.questionId);
       if (!q) continue;
       const st = typeStat.get(q.type) ?? { c: 0, t: 0 };
       st.t++; if (an.correct === true) st.c++;
@@ -5796,7 +5810,7 @@ app.get("/api/admin/analytics-overview", requirePermission("results.view"), asyn
   const demoGroup = (keyOf: (u: User) => string | null) => {
     const buckets = new Map<string, Attempt[]>();
     for (const a of submitted) {
-      const student = d.users.find((u) => u.id === a.candidateId);
+      const student = usersById.get(a.candidateId);
       const key = student ? keyOf(student) : null;
       if (!key) continue;
       (buckets.get(key) ?? buckets.set(key, []).get(key)!).push(a);
@@ -5807,7 +5821,7 @@ app.get("/api/admin/analytics-overview", requirePermission("results.view"), asyn
   };
   const demographics = {
     byGender: demoGroup((u) => u.gender ?? null),
-    byDepartment: demoGroup((u) => (u.departmentId ? (d.departments.find((dep) => dep.id === u.departmentId)?.name ?? null) : null)),
+    byDepartment: demoGroup((u) => (u.departmentId ? (departmentsById.get(u.departmentId)?.name ?? null) : null)),
   };
 
   // ---- Row 3A: question difficulty tiers (real correctness-rate bands, institution-wide) ----
@@ -5838,13 +5852,16 @@ app.get("/api/admin/analytics-overview", requirePermission("results.view"), asyn
   }
 
   // ---- Row 3C: weekly attempt activity (real submission counts, last 6 weeks) ----
-  const weeklyActivity: { week: string; attempts: number }[] = [];
-  for (let i = 5; i >= 0; i--) {
-    const end = new Date(nowD.getTime() - i * 7 * 86_400_000);
-    const start = new Date(end.getTime() - 7 * 86_400_000);
-    const count = submitted.filter((a) => a.submittedAt && new Date(a.submittedAt) > start && new Date(a.submittedAt) <= end).length;
-    weeklyActivity.push({ week: `Wk ${6 - i}`, attempts: count });
+  // Each submission time is read once and dropped into its week, instead of re-reading every attempt's date for each of the 6 weeks.
+  const weekCounts = new Array<number>(6).fill(0);
+  const weekMs = 7 * 86_400_000;
+  for (const a of submitted) {
+    if (!a.submittedAt) continue;
+    const ago = nowD.getTime() - new Date(a.submittedAt).getTime(); // how long ago it was submitted
+    if (ago < 0 || ago >= 6 * weekMs) continue;                      // in the future, or older than 6 weeks
+    weekCounts[5 - Math.floor(ago / weekMs)]++;                     // week windows are (end - 7 days, end], oldest first
   }
+  const weeklyActivity: { week: string; attempts: number }[] = weekCounts.map((attempts, i) => ({ week: `Wk ${i + 1}`, attempts }));
 
   // ---- Row 4A: monthly average-score trend (real, last 6 months) ----
   const monthlyPerformance = months6.map((m) => {
@@ -5852,25 +5869,29 @@ app.get("/api/admin/analytics-overview", requirePermission("results.view"), asyn
     return { month: m.label, score: ax.length ? avg(ax.map((a) => a.score ?? 0)) : null };
   });
 
-  res.json({
+  const payload = {
     cards, subjectTrend, topSubjects, subjectBars, questionTypeAnalysis, questionDifficulty,
     accuracy, paceBuckets, weeklyActivity, monthlyPerformance, scoreDistribution, demographics,
-  });
+  };
+  analyticsCache.set(tenantId ?? "", payload);
+  res.json(payload);
 });
 
 // ---- admin: certificates ----
 app.get("/api/admin/certificates", requirePermission("results.view"), (req, res) => {
   const tenantId = currentTenantId(req);
+  const usersById = new Map(db.data!.users.map((u) => [u.id, u]));
+  const examsById = new Map(db.data!.exams.map((e) => [e.id, e]));
   const certificates = db.data!.certificates
     .filter((c) => c.tenantId === tenantId)
     .map((c) => ({
       certNumber: c.certNumber,
       score: c.score,
       issuedAt: c.issuedAt,
-      examTitle: db.data!.exams.find((e) => e.id === c.examId)?.title ?? "Examination",
-      candidateName: db.data!.users.find((u) => u.id === c.candidateId)?.name ?? "Candidate",
+      examTitle: examsById.get(c.examId)?.title ?? "Examination",
+      candidateName: usersById.get(c.candidateId)?.name ?? "Candidate",
     }))
-    .sort((a, b) => b.issuedAt.localeCompare(a.issuedAt));
+    .sort((a, b) => newestFirst(a.issuedAt, b.issuedAt));
   res.json({ certificates });
 });
 
@@ -5878,14 +5899,17 @@ app.get("/api/admin/certificates", requirePermission("results.view"), (req, res)
 app.get("/api/admin/registrations", requirePermission("students.manage"), (req, res) => {
   const tenantId = currentTenantId(req);
   const candidateIds = new Set(db.data!.users.filter((u) => u.role === "candidate" && u.tenantId === tenantId).map((u) => u.id));
+  // Looked up by id, not searched for again for every registration (with thousands of each, that took seconds).
+  const examsById = new Map(db.data!.exams.map((e) => [e.id, e]));
+  const usersById = new Map(db.data!.users.map((u) => [u.id, u]));
+  const attemptsOf = groupBy(db.data!.attempts, (a) => a.registrationId);
   const rows = db.data!.registrations
     .filter((r) => r.tenantId === tenantId && candidateIds.has(r.candidateId))
     .map((r) => {
-    const exam = db.data!.exams.find((e) => e.id === r.examId);
-    const cand = db.data!.users.find((u) => u.id === r.candidateId);
-    const attempt = db.data!.attempts
-      .filter((a) => a.registrationId === r.id)
-      .sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0] ?? null;
+    const exam = examsById.get(r.examId);
+    const cand = usersById.get(r.candidateId);
+    const attempt = [...(attemptsOf.get(r.id) ?? [])]
+      .sort((a, b) => newestFirst(a.startedAt, b.startedAt))[0] ?? null;
     return {
       id: r.id,
       examTitle: exam?.title ?? "Examination",
@@ -5938,20 +5962,25 @@ app.patch("/api/admin/registrations/:id/status", requirePermission("students.man
 // ---- admin: candidate directory ----
 app.get("/api/admin/candidate-stats", requirePermission("students.manage"), (req, res) => {
   const tenantId = currentTenantId(req);
+  // Grouped once up front: looking each student's rows up in a list of thousands, student after student, kept the server busy for
+  // a quarter of a second on a big school.
+  const attemptsOf = groupBy(db.data!.attempts.filter((a) => a.status === "submitted"), (a) => a.candidateId);
+  const registrationsOf = groupBy(db.data!.registrations, (r) => r.candidateId);
+  const certificatesOf = groupBy(db.data!.certificates, (c) => c.candidateId);
   const candidates = db.data!.users
     .filter((u) => u.role === "candidate" && u.tenantId === tenantId)
     .map((u) => {
-      const myAttempts = db.data!.attempts.filter((a) => a.candidateId === u.id && a.status === "submitted");
+      const myAttempts = attemptsOf.get(u.id) ?? [];
       const scores = myAttempts.map((a) => a.score ?? 0);
       const last = myAttempts.map((a) => a.submittedAt).filter(Boolean).sort().pop() ?? null;
       return {
         id: u.id,
         name: u.name,
         email: u.email,
-        registered: db.data!.registrations.filter((r) => r.candidateId === u.id).length,
+        registered: registrationsOf.get(u.id)?.length ?? 0,
         submitted: myAttempts.length,
         avgScore: scores.length ? Math.round(scores.reduce((p, c) => p + c, 0) / scores.length) : 0,
-        certificates: db.data!.certificates.filter((c) => c.candidateId === u.id).length,
+        certificates: certificatesOf.get(u.id)?.length ?? 0,
         lastActivity: last,
       };
     });
@@ -5963,15 +5992,22 @@ app.get("/api/admin/candidate-stats", requirePermission("students.manage"), (req
 app.get("/api/admin/students", requirePermission("students.manage"), async (req, res) => {
   const tenantId = currentTenantId(req);
   const evMap = await proctorStore.forAttempts(db.data!.attempts.filter((a) => a.status === "submitted" && a.tenantId === tenantId).map((a) => a.id));
+  // Grouped / indexed once up front instead of searching the whole tables again for every student (see group.ts).
+  const registrationsOf = groupBy(db.data!.registrations, (r) => r.candidateId);
+  const submittedOf = groupBy(db.data!.attempts.filter((a) => a.status === "submitted"), (a) => a.candidateId);
+  const certificatesOf = groupBy(db.data!.certificates, (c) => c.candidateId);
+  const examsById = new Map(db.data!.exams.map((e) => [e.id, e]));
+  const departmentsById = new Map(db.data!.departments.map((d) => [d.id, d]));
+  const programsById = new Map(db.data!.programs.map((p) => [p.id, p]));
   const students = db.data!.users
     .filter((u) => u.role === "candidate" && u.tenantId === tenantId)
     .map((u) => {
-      const regs = db.data!.registrations.filter((r) => r.candidateId === u.id);
-      const attempts = db.data!.attempts.filter((a) => a.candidateId === u.id && a.status === "submitted");
+      const regs = registrationsOf.get(u.id) ?? [];
+      const attempts = submittedOf.get(u.id) ?? [];
       const scores = attempts.map((a) => a.score ?? 0);
       const integrities = attempts.map((a) => scoreOf(cleanEvents(evMap.get(a.id) ?? [], a.submittedAt)));
       const last = attempts.map((a) => a.submittedAt).filter(Boolean).sort().pop() ?? null;
-      const missingDays = regs.filter((r) => attendanceFor(r, db.data!.exams.find((e) => e.id === r.examId)) === "absent").length;
+      const missingDays = regs.filter((r) => attendanceFor(r, examsById.get(r.examId)) === "absent").length;
       return {
         id: u.id,
         name: u.name,
@@ -5981,15 +6017,15 @@ app.get("/api/admin/students", requirePermission("students.manage"), async (req,
         studentClass: u.studentClass ?? null,
         phone: u.phone ? (decryptString(u.phone) ?? null) : null,
         departmentId: u.departmentId ?? null,
-        departmentName: u.departmentId ? (db.data!.departments.find((d) => d.id === u.departmentId)?.name ?? null) : null,
+        departmentName: u.departmentId ? (departmentsById.get(u.departmentId)?.name ?? null) : null,
         programId: u.programId ?? null,
-        programName: u.programId ? (db.data!.programs.find((p) => p.id === u.programId)?.name ?? null) : null,
+        programName: u.programId ? (programsById.get(u.programId)?.name ?? null) : null,
         enrollments: regs.length,
         confirmed: regs.filter((r) => r.approval === "confirmed").length,
         completed: attempts.length,
         avgScore: scores.length ? Math.round(scores.reduce((p, c) => p + c, 0) / scores.length) : null,
         avgIntegrity: integrities.length ? Math.round(integrities.reduce((p, c) => p + c, 0) / integrities.length) : null,
-        certificates: db.data!.certificates.filter((c) => c.candidateId === u.id).length,
+        certificates: certificatesOf.get(u.id)?.length ?? 0,
         missingDays,
         lastActivity: last,
       };
@@ -6720,8 +6756,10 @@ app.post("/api/super-admin/notifications/:id/read", requireSuperAdmin, async (re
 app.get("/api/admin/integrity", requirePermission("results.view"), async (req, res) => {
   const tenantId = currentTenantId(req);
   const submitted = db.data!.attempts.filter((a) => a.status === "submitted" && a.tenantId === tenantId);
-  const userName = (id: string) => db.data!.users.find((u) => u.id === id)?.name ?? "Candidate";
-  const examOf = (id: string) => db.data!.exams.find((e) => e.id === id);
+  const usersById = new Map(db.data!.users.map((u) => [u.id, u]));
+  const examsById = new Map(db.data!.exams.map((e) => [e.id, e]));
+  const userName = (id: string) => usersById.get(id)?.name ?? "Candidate";
+  const examOf = (id: string) => examsById.get(id);
   const evMap = await proctorStore.forAttempts(submitted.map((a) => a.id));
   const flaggedAll = [...evMap.values()].flat().filter((e) => e.severity !== "info");
 
@@ -7896,6 +7934,7 @@ app.get("/api/status/uptime", async (req, res) => {
 });
 
 // ---- admin: Dashboard (aggregated overview) ----
+const questionsPerfCache = createTtlCache<{ skipRate: number; mostSkippedCount: number; subject: string }>(60_000);
 app.get("/api/admin/dashboard", requirePermission("monitor.view"), async (req, res) => {
   const d = db.data!;
   const tenantId = currentTenantId(req);
@@ -7912,11 +7951,20 @@ app.get("/api/admin/dashboard", requirePermission("monitor.view"), async (req, r
     const x = new Date(nowD.getFullYear(), nowD.getMonth() - i, 1);
     months.push({ key: `${x.getFullYear()}-${x.getMonth()}`, label: x.toLocaleString(undefined, { month: "short" }) });
   }
+  // Each attempt's month is worked out ONCE and counted, instead of re-reading every attempt's date for each of the 12 months.
+  const countBy = <T,>(items: readonly T[], keyOf: (x: T) => string | null) => {
+    const m = new Map<string, number>();
+    for (const x of items) { const k = keyOf(x); if (k) m.set(k, (m.get(k) ?? 0) + 1); }
+    return m;
+  };
+  const takenByMonth = countBy(d.attempts, (a) => (a.tenantId === tenantId ? monthKey(a.startedAt) : null));
+  const createdByMonth = countBy(d.exams, (e) => (e.tenantId === tenantId ? monthKey(e.createdAt) : null));
+  const passedByMonth = countBy(submitted, (a) => (a.passed && a.submittedAt ? monthKey(a.submittedAt) : null));
   const examActivity = months.map((m) => ({
     label: m.label,
-    taken: d.attempts.filter((a) => a.tenantId === tenantId && monthKey(a.startedAt) === m.key).length,
-    created: d.exams.filter((e) => e.tenantId === tenantId && monthKey(e.createdAt) === m.key).length,
-    passed: submitted.filter((a) => a.passed && a.submittedAt && monthKey(a.submittedAt) === m.key).length,
+    taken: takenByMonth.get(m.key) ?? 0,
+    created: createdByMonth.get(m.key) ?? 0,
+    passed: passedByMonth.get(m.key) ?? 0,
   }));
 
   // Month-over-month completion growth.
@@ -7959,7 +8007,7 @@ app.get("/api/admin/dashboard", requirePermission("monitor.view"), async (req, r
     .slice(0, 6);
 
   const recentSlice = [...submitted]
-    .sort((a, b) => (b.submittedAt ?? "").localeCompare(a.submittedAt ?? ""))
+    .sort((a, b) => newestFirst(a.submittedAt, b.submittedAt))
     .slice(0, 8);
   const liveAttempts = d.attempts.filter((a) => a.status === "in_progress" && a.tenantId === tenantId);
   const dashEvMap = await proctorStore.forAttempts([...recentSlice.map((a) => a.id), ...liveAttempts.map((a) => a.id)]);
@@ -8014,30 +8062,35 @@ app.get("/api/admin/dashboard", requirePermission("monitor.view"), async (req, r
     .slice(0, 6);
 
   // ---- Questions performance: skip rate + most-skipped subject (bounded scan) ----
-  const perfIds = submitted.slice(-150).map((a) => a.id);
-  const perfAns = await answerStore.forAttempts(perfIds);
-  let totalAns = 0, blankAns = 0;
-  const skipByQ = new Map<string, number>();
-  for (const arr of perfAns.values()) {
-    for (const an of arr) {
-      totalAns++;
-      if (!an.value || String(an.value).trim() === "") {
-        blankAns++;
-        skipByQ.set(an.questionId, (skipByQ.get(an.questionId) ?? 0) + 1);
+  // History over the last 150 results, so it is reused for a minute (loading those answers is the slowest part of this page).
+  let questionsPerf = questionsPerfCache.get(tenantId ?? "");
+  if (!questionsPerf) {
+    const perfIds = submitted.slice(-150).map((a) => a.id);
+    const perfAns = await answerStore.forAttempts(perfIds);
+    let totalAns = 0, blankAns = 0;
+    const skipByQ = new Map<string, number>();
+    for (const arr of perfAns.values()) {
+      for (const an of arr) {
+        totalAns++;
+        if (!an.value || String(an.value).trim() === "") {
+          blankAns++;
+          skipByQ.set(an.questionId, (skipByQ.get(an.questionId) ?? 0) + 1);
+        }
       }
     }
+    let topSkip: { count: number; subject: string } | null = null;
+    for (const [qid, count] of skipByQ) {
+      if (topSkip && count <= topSkip.count) continue;
+      const q = d.questions.find((x) => x.id === qid);
+      topSkip = { count, subject: q ? examById(q.examId)?.title ?? "—" : "—" };
+    }
+    questionsPerf = {
+      skipRate: totalAns ? Math.round((blankAns / totalAns) * 100) : 0,
+      mostSkippedCount: topSkip?.count ?? 0,
+      subject: topSkip?.subject ?? "—",
+    };
+    questionsPerfCache.set(tenantId ?? "", questionsPerf);
   }
-  let topSkip: { count: number; subject: string } | null = null;
-  for (const [qid, count] of skipByQ) {
-    if (topSkip && count <= topSkip.count) continue;
-    const q = d.questions.find((x) => x.id === qid);
-    topSkip = { count, subject: q ? examById(q.examId)?.title ?? "—" : "—" };
-  }
-  const questionsPerf = {
-    skipRate: totalAns ? Math.round((blankAns / totalAns) * 100) : 0,
-    mostSkippedCount: topSkip?.count ?? 0,
-    subject: topSkip?.subject ?? "—",
-  };
 
   // ---- Proctoring: attempts with at least one non-info event (recent + live window) ----
   const cheatingDetected = [...dashEvMap.values()].filter((evs) => evs.some((e) => e.severity !== "info")).length;

@@ -52,8 +52,40 @@ export function getRecent<T>(path: string, maxAgeMs = 60_000): Promise<T> {
   return p;
 }
 
+// "Show what I last saw, then update it": the last answer to a page's main question is kept for the rest of the visit, so going back to
+// a page shows it at once while the new answer is fetched behind it (a trip to the server takes about half a second, and used to be
+// all of the wait). It is forgotten on any change we send — signing in or out included — so nobody sees another person's data or
+// their own data from before a save. Only used by read-only list pages (see getSwr's callers), never by anything live.
+const swrStore = new Map<string, unknown>();
+const SWR_MAX_PAGES = 40;
+const remember = (path: string, value: unknown) => {
+  if (swrStore.size >= SWR_MAX_PAGES && !swrStore.has(path)) swrStore.delete(swrStore.keys().next().value as string); // oldest out
+  swrStore.set(path, value);
+};
+
+/**
+ * Like `api.get(path).then(onData)`, except that if this page's data was fetched earlier in the visit, `onData` is called with it
+ * straight away and then again with the fresh answer (only if that is different). Resolves with the fresh answer; fails like api.get.
+ */
+export function getSwr<T>(path: string, onData: (data: T) => void): Promise<T> {
+  const cached = swrStore.get(path) as T | undefined;
+  if (cached !== undefined) onData(cached);
+  const startedAt = writes;
+  return request<T>(path).then((fresh) => {
+    if (writes === startedAt) remember(path, fresh); // an answer that was on its way when a change went out may already be out of date
+    if (cached === undefined || JSON.stringify(cached) !== JSON.stringify(fresh)) onData(fresh);
+    return fresh;
+  });
+}
+
+/** Fetches a page's data ahead of time (the pointer is on its link) so `getSwr` has it when the page opens. Failures are ignored. */
+export function warmSwr(path: string): void {
+  const startedAt = writes;
+  void request(path).then((fresh) => { if (writes === startedAt) remember(path, fresh); }).catch(() => {});
+}
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
-  if (options.method && options.method !== "GET") { writes++; recent.clear(); inFlight.clear(); }
+  if (options.method && options.method !== "GET") { writes++; recent.clear(); inFlight.clear(); swrStore.clear(); }
   const res = await fetch(`/api${path}`, {
     headers: { "Content-Type": "application/json" },
     credentials: "include",

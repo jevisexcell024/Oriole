@@ -4,7 +4,7 @@ import { Loader2, ArrowRight, CheckCircle2 } from "lucide-react";
 import { AdminShell } from "@/components/AdminShell";
 import { ErrorBanner } from "@/components/ui";
 import { PageHeader } from "@/components/PageHeader";
-import { api } from "@/lib/api";
+import { api, getSwr } from "@/lib/api";
 import { DataTable, type Column } from "@/components/DataTable";
 import { useT } from "@/lib/i18n";
 import { ContentSkeleton } from "@/components/Skeletons";
@@ -28,7 +28,7 @@ export function AdminGrading() {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    api.get<{ queue: QueueItem[] }>("/admin/grading/queue").then((d) => setQueue(d.queue)).catch((e) => setError(e.message));
+    getSwr<{ queue: QueueItem[] }>("/admin/grading/queue", (d) => setQueue(d.queue)).catch((e) => setError(e.message));
   }, []);
 
   const columns: Column<QueueItem>[] = [

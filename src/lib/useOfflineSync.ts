@@ -47,6 +47,9 @@ export interface OfflineSyncState {
   offlineDuration: number;
 }
 
+/** `answersOnly`: send only the saved answers (used when the exam is ending), not pictures, flags or location pings. */
+export interface SyncOptions { answersOnly?: boolean }
+
 interface UseOfflineSyncOptions {
   attemptId: string;
   examTitle?: string;
@@ -133,10 +136,11 @@ export function useOfflineSync(options: UseOfflineSyncOptions) {
   /**
    * Sync all pending data to server.
    */
-  const sync = useCallback(async (): Promise<boolean> => {
+  const sync = useCallback(async (opts?: SyncOptions): Promise<boolean> => {
     if (!attemptId || !enabled || syncingRef.current || !navigator.onLine) {
       return false;
     }
+    const answersOnly = opts?.answersOnly === true;
 
     syncingRef.current = true;
     dirtyRef.current = false;
@@ -161,6 +165,9 @@ export function useOfflineSync(options: UseOfflineSyncOptions) {
         }
       }
 
+      // When the exam is ending, only the answers matter here: pictures, flags and location pings can take many requests, and the
+      // student would be left waiting on them.
+      if (!answersOnly) {
       // Sync snapshots (batch them)
       const snapshots = await getUnsyncedSnapshots(attemptId);
       for (const snapshot of snapshots.slice(0, 5)) { // Max 5 at a time
@@ -209,6 +216,7 @@ export function useOfflineSync(options: UseOfflineSyncOptions) {
           // Geofence less critical
         }
       }
+      }
 
       await updateUnsyncedCount();
 
@@ -256,9 +264,9 @@ export function useOfflineSync(options: UseOfflineSyncOptions) {
   /**
    * Force sync all data now, with retries.
    */
-  const syncNow = useCallback(async (): Promise<boolean> => {
+  const syncNow = useCallback(async (opts?: SyncOptions): Promise<boolean> => {
     for (let i = 0; i < 3; i++) {
-      if (await sync() && (await getUnsyncedAnswers(attemptId)).length === 0) return true;
+      if (await sync(opts) && (await getUnsyncedAnswers(attemptId)).length === 0) return true;
       if (!navigator.onLine) break;
       await new Promise((r) => setTimeout(r, 500));
     }

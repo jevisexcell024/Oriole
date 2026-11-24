@@ -47,6 +47,8 @@ type LoadResp = ExamLoad;
 /** Text-size steps offered on the exam page, and where the choice is remembered. */
 const TEXT_SCALES = [1, 1.15, 1.3, 1.5] as const;
 const TEXT_SCALE_KEY = "orcalis-exam-text-scale";
+/** How long a warning banner ("Integrity violation recorded…") stays on screen before it fades. */
+const BANNER_MS = 10_000;
 
 export function Session() {
   const t = useT();
@@ -57,16 +59,19 @@ export function Session() {
   const [idx, setIdx] = useState(0);
   const [remaining, setRemaining] = useState<number | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  // True while the exam is being ended FOR the student (a violation, the time running out, the school closing it): the screen is then
+  // covered with a "Submitting your exam" message instead of looking frozen.
+  const [autoSubmitting, setAutoSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const submittedRef = useRef(false);
-
   const proctored = data?.exam.proctored ?? false;
   const ld = data?.exam.lockdown;
   const violationLimit = ld?.violationLimit ?? 0;
 
   const [violationCount, setViolationCount] = useState(0);
   const [integrity, setIntegrity] = useState(100);
-  const [banner, setBanner] = useState<{ msg: string; level: "warn" | "crit" } | null>(null);
+  // `keep`: stays until the exam ends. Other banners (a warning) fade after BANNER_MS so an old warning is not left on the page.
+  const [banner, setBanner] = useState<{ msg: string; level: "warn" | "crit"; keep?: boolean } | null>(null);
   const [flagged, setFlagged] = useState<Set<string>>(new Set());
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [paused, setPaused] = useState(false);
@@ -118,7 +123,7 @@ export function Session() {
   // Handler for auto-submit from batch response (violation limit reached)
   const handleBatchAutoSubmit = useCallback(() => {
     if (!submittedRef.current) {
-      setBanner({ msg: "Violation limit reached — your exam is being submitted automatically.", level: "crit" });
+      setBanner({ msg: "Violation limit reached — your exam is being submitted automatically.", level: "crit", keep: true });
       submitRef.current?.(true);
     }
   }, []);
@@ -288,10 +293,21 @@ export function Session() {
     // would re-run this loader every render (a refetch loop), so it's omitted.
   }, [attemptId, navigate]);
 
+  // `batch` and `offlineSync` are rebuilt on every render, so they are read through refs: listing them as dependencies made `submit`
+  // a new function on every render, which re-ran every effect that uses it — after a violation the page re-rendered thousands of
+  // times a second and the countdown kept restarting.
+  const batchRef = useRef(batch);
+  batchRef.current = batch;
+  const offlineSyncRef = useRef(offlineSync);
+  offlineSyncRef.current = offlineSync;
+
   const submit = useCallback(async (auto = false) => {
     if (submittedRef.current || !attemptId) return;
+    const batch = batchRef.current;
+    const offlineSync = offlineSyncRef.current;
     submittedRef.current = true;
     setSubmitting(true);
+    if (auto) setAutoSubmitting(true); // cover the screen with "Submitting your exam" right away, before any network step
     setError(null);
     // The internet is down (or the school's server can't be reached): don't block the student. Their answers, and the fact that
     // they finished, are kept on this computer and handed in the moment the connection is back — by the receipt page, by the
@@ -304,16 +320,16 @@ export function Session() {
     };
     try {
       await offlineWrites.current;
-      // Make sure every buffered answer is persisted before we grade.
-      // Try multiple sync mechanisms to ensure nothing is lost.
-      const saved = await sync.flushNow();
-
-      // Sync any offline-stored data (IndexedDB)
-      const recovered = await offlineSync.syncNow();
+      // Make sure every buffered answer is persisted before we grade. Each way of saving is tried, nothing is dropped — but they run
+      // at the SAME time rather than one after another (each one is a trip to the server, and they used to queue up behind each
+      // other). When the exam is being ended for the student, the copy kept on this computer sends only the answers: the camera
+      // pictures and flags are sent by the batch below (and a violation was already reported the moment it happened).
+      const [saved, recovered] = await Promise.all([
+        sync.flushNow(),                                               // the answers buffered while typing
+        offlineSync.syncNow(auto ? { answersOnly: true } : undefined), // the copy kept on this computer (IndexedDB)
+        useBatching ? batch.flushNow() : Promise.resolve(true),        // any queued flags and pictures
+      ]);
       if (!saved || !recovered) { await finishLater(); return; }
-
-      // Also flush any batched data
-      if (useBatching) await batch.flushNow();
 
       try {
         await api.post(`/attempts/${attemptId}/submit`);
@@ -331,14 +347,15 @@ export function Session() {
       submittedRef.current = false;
       setError(e instanceof Error ? e.message : "Could not submit.");
       setSubmitting(false);
+      setAutoSubmitting(false);
     }
-  }, [attemptId, navigate, useBatching, batch, offlineSync]);
+  }, [attemptId, navigate, useBatching]);
 
   // Keep submitRef updated for callbacks that need it
   useEffect(() => { submitRef.current = submit; }, [submit]);
 
   // If the server reports the exam closed mid-save, finalize immediately.
-  useEffect(() => { sync.onClosed(() => submit(true)); }, [submit]);
+  useEffect(() => { sync.onClosed(() => { void submitRef.current?.(true); }); }, []);
 
   // Track browser connectivity so we can block submit and show an offline banner.
   useEffect(() => {
@@ -362,12 +379,12 @@ export function Session() {
       const elapsed = performance.now() - perfBase;
       const ms = deadline - (serverNow + elapsed);
       setRemaining(Math.max(0, Math.floor(ms / 1000)));
-      if (ms <= 0) submit(true);
+      if (ms <= 0) void submitRef.current?.(true);
     };
     tick();
     const id = setInterval(tick, 1000);
     return () => clearInterval(id);
-  }, [data, submit]);
+  }, [data]);
 
   // Poll the live proctor control channel: pause/resume, messages, and termination.
   // When batching is enabled, control state is piggybacked on batch responses,
@@ -423,18 +440,30 @@ export function Session() {
   // the first violation submits immediately with no prior warning.
   useEffect(() => {
     if (violationCount === 0) return;
+    // Setting the very same banner again must not count as a change (a new object every time would re-render the page again).
+    const show = (msg: string, level: "warn" | "crit", keep?: boolean) =>
+      setBanner((cur) => (cur && cur.msg === msg && cur.level === level && cur.keep === keep ? cur : { msg, level, keep }));
     if (violationLimit === 0) {
-      setBanner({ msg: "Malpractice detected — your exam has been submitted.", level: "crit" });
-      submit(true);
+      show("Malpractice detected — your exam is being submitted.", "crit", true);
+      void submitRef.current?.(true);
     } else if (violationCount >= violationLimit) {
-      setBanner({ msg: "Violation limit reached — your exam is being submitted automatically.", level: "crit" });
-      submit(true);
+      show("Violation limit reached — your exam is being submitted automatically.", "crit", true);
+      void submitRef.current?.(true);
     } else if (violationCount === violationLimit - 1) {
-      setBanner({ msg: `Final warning — one more violation will auto-submit your exam (${violationCount}/${violationLimit}).`, level: "crit" });
+      show(`Final warning — one more violation will auto-submit your exam (${violationCount}/${violationLimit}).`, "crit");
     } else {
-      setBanner({ msg: `Integrity violation recorded (${violationCount}/${violationLimit}). Stay in fullscreen and don't switch away.`, level: "warn" });
+      show(`Integrity violation recorded (${violationCount}/${violationLimit}). Stay in fullscreen and don't switch away.`, "warn");
     }
-  }, [violationCount, violationLimit, submit]);
+  }, [violationCount, violationLimit]);
+
+  // A warning is not left on the page for the rest of the exam: it fades after a while. (The ones saying the exam is being submitted
+  // stay — see `keep`.) Keyed on the words, so a warning that is shown again starts its time again.
+  useEffect(() => {
+    if (!banner || banner.keep) return;
+    const msg = banner.msg;
+    const id = window.setTimeout(() => setBanner((cur) => (cur && cur.msg === msg ? null : cur)), BANNER_MS);
+    return () => window.clearTimeout(id);
+  }, [banner?.msg, banner?.keep]);
 
   // Periodic webcam snapshot upload for the live proctoring wall.
   // Uses adaptive settings based on connection quality to minimize bandwidth.
@@ -584,6 +613,18 @@ export function Session() {
 
   return (
     <div className="min-h-screen bg-[var(--bg)]">
+      {/* The exam is being ended for the student (violation, time up, closed by the school). Above every other screen — including
+          "locked to fullscreen", which used to stay up and ask them to go back while the exam was already being handed in. */}
+      {autoSubmitting && (
+        <div className="fixed inset-0 z-[80] flex flex-col items-center justify-center gap-4 bg-[var(--color-navy)] text-white" role="alert" aria-live="assertive">
+          <Loader2 className="h-9 w-9 animate-spin" />
+          <p className="text-xl font-bold">{t("run.submitting")}</p>
+          <p className="max-w-md text-center text-sm text-white/70">
+            {banner?.keep ? banner.msg : "Your exam is being handed in. Please wait — do not close this window."}
+          </p>
+        </div>
+      )}
+
       {/* Proctor pause — freezes the exam until resumed (or geofence auto-pause, until the candidate returns) */}
       {paused && (
         <div className="fixed inset-0 z-[60] flex flex-col items-center justify-center gap-4 bg-[var(--color-navy)] text-white">

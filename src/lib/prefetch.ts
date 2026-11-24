@@ -2,6 +2,8 @@
 // first visit to one used to cost a download, on top of the server's answer. Importing the same page here and in main.tsx gives the
 // same file, so this only warms the browser's copy.
 
+import { warmSwr } from "@/lib/api";
+
 type Loader = () => Promise<unknown>;
 
 /** [address pattern, loader] — `:x` stands for any one piece of the address. */
@@ -15,6 +17,7 @@ const PAGES: [RegExp, Loader][] = [
   [/^\/certificates$/, () => import("@/pages/Certificates")],
   [/^\/exams\/[^/]+\/checkin$/, () => import("@/pages/Checkin")],
   [/^\/attempts\/[^/]+\/session$/, () => import("@/pages/Session")],
+  [/^\/attempts\/[^/]+\/result$/, () => import("@/pages/Result")],
   [/^\/admin\/dashboard$/, () => import("@/pages/AdminDashboard")],
   [/^\/admin\/exams$/, () => import("@/pages/AdminExams")],
   [/^\/admin\/exams\/[^/]+$/, () => import("@/pages/ExamBuilder")],
@@ -47,6 +50,32 @@ export function prefetchRoute(pathname: string): void {
   if (!hit) return;
   started.add(pathname);
   hit[1]().catch(() => started.delete(pathname)); // a failed download is simply tried again next time
+}
+
+/** Which server answers a page asks for first (the ones its `getSwr` calls use), so they can be fetched while the pointer is still on the link. */
+const PAGE_DATA: [RegExp, string[]][] = [
+  [/^\/admin\/exams$/, ["/admin/exams-overview"]],
+  [/^\/admin\/grading$/, ["/admin/grading/queue"]],
+  [/^\/admin\/results$/, ["/admin/results", "/admin/results-by-cohort"]],
+  [/^\/admin\/candidates$/, ["/admin/students"]],
+  [/^\/admin\/students$/, ["/admin/students"]],
+  [/^\/admin\/scheduler$/, ["/admin/exams"]],
+  [/^\/results$/, ["/my/results"]],
+  [/^\/certificates$/, ["/certificates"]],
+];
+const warmedAt = new Map<string, number>();
+
+/** The pointer is on a link: start fetching that page's data, so it is often already here when the click lands. At most once every 20 s per answer. */
+export function warmPageData(pathname: string): void {
+  if (connectionIsTight()) return;
+  const hit = PAGE_DATA.find(([re]) => re.test(pathname));
+  if (!hit) return;
+  for (const path of hit[1]) {
+    const last = warmedAt.get(path) ?? 0;
+    if (Date.now() - last < 20_000) continue;
+    warmedAt.set(path, Date.now());
+    warmSwr(path);
+  }
 }
 
 /** The pages a student / staff member opens most, in the order to warm them. */

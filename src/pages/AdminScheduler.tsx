@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 import { Loader2, Radio, CalendarCheck, CalendarX, Infinity as InfinityIcon, ChartBarBig, Hourglass, CalendarDays, Pencil } from "lucide-react";
 import { AdminShell } from "@/components/AdminShell";
-import { api } from "@/lib/api";
+import { api, getSwr } from "@/lib/api";
 import { useT } from "@/lib/i18n";
 import { scheduleStatus, timelineRange, barGeometry, upNext, distanceUnit, type ScheduleStatus } from "@/lib/schedule";
 import type { Exam } from "@shared/types";
@@ -60,7 +60,7 @@ export function AdminScheduler() {
 
   // Only published exams are scheduled here; drafts live in the Examinations panel.
   useEffect(() => {
-    api.get<{ items: Item[] }>("/admin/exams").then((d) => setItems(d.items.filter((i) => i.exam.status === "published"))).catch(() => setItems([]));
+    getSwr<{ items: Item[] }>("/admin/exams", (d) => setItems(d.items.filter((i) => i.exam.status === "published"))).catch(() => setItems([]));
   }, []);
   // Statuses change as time passes (an exam opens, a window ends), so look at the clock once a minute.
   useEffect(() => { const id = setInterval(() => setNow(Date.now()), 60_000); return () => clearInterval(id); }, []);

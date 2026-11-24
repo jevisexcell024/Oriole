@@ -3,7 +3,7 @@ import { Link, useNavigate } from "react-router-dom";
 import { Award, ExternalLink, Printer } from "lucide-react";
 import { Shell } from "@/components/Shell";
 import { Skeleton, EmptyState } from "@/components/ui";
-import { api } from "@/lib/api";
+import { getSwr } from "@/lib/api";
 import { PageHeader } from "@/components/PageHeader";
 import type { Certificate, Exam } from "@shared/types";
 
@@ -14,7 +14,7 @@ export function Certificates() {
   const [certs, setCerts] = useState<CertWithExam[] | null>(null);
 
   useEffect(() => {
-    api.get<{ certificates: CertWithExam[] }>("/certificates").then((d) => setCerts(d.certificates)).catch(() => setCerts([]));
+    getSwr<{ certificates: CertWithExam[] }>("/certificates", (d) => setCerts(d.certificates)).catch(() => setCerts([]));
   }, []);
 
   return (

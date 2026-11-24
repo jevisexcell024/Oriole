@@ -7,7 +7,7 @@ import {
 } from "lucide-react";
 import { AdminShell } from "@/components/AdminShell";
 import { ErrorBanner } from "@/components/ui";
-import { api } from "@/lib/api";
+import { api, getSwr } from "@/lib/api";
 import { csvCell } from "@shared/csvSafe";
 import { PageHeader } from "@/components/PageHeader";
 import { useT } from "@/lib/i18n";
@@ -124,12 +124,12 @@ export function AdminResults() {
   const [viewMode, setViewMode] = useState<"exam" | "cohort">("exam");
 
   const reload = () =>
-    api.get<{ overview: Overview; perExam: PerExam[]; attempts: AttemptRow[] }>("/admin/results")
-      .then(setData).catch((e) => setError((e as Error).message));
+    getSwr<{ overview: Overview; perExam: PerExam[]; attempts: AttemptRow[] }>("/admin/results", setData)
+      .catch((e) => setError((e as Error).message));
 
   const reloadCohorts = () =>
-    api.get<{ cohorts: CohortRaw[] }>("/admin/results-by-cohort")
-      .then((d) => setCohortsRaw(d.cohorts)).catch(() => setCohortsRaw([]));
+    getSwr<{ cohorts: CohortRaw[] }>("/admin/results-by-cohort", (d) => setCohortsRaw(d.cohorts))
+      .catch(() => setCohortsRaw([]));
 
   useEffect(() => { reload(); reloadCohorts(); }, []);
 

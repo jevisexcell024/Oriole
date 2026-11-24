@@ -2,7 +2,7 @@ import { useEffect } from "react";
 import { useLocation } from "react-router-dom";
 import { useAuth } from "@/lib/auth";
 import { isStaff } from "@/lib/roles";
-import { prefetchRoute, whenIdle, STAFF_FIRST, STUDENT_FIRST } from "@/lib/prefetch";
+import { prefetchRoute, warmPageData, whenIdle, STAFF_FIRST, STUDENT_FIRST } from "@/lib/prefetch";
 
 /** True while a student is taking an exam: nothing extra is downloaded then, so the exam keeps the whole connection. */
 const inExam = (pathname: string) => /^\/attempts\/[^/]+\/session$/.test(pathname);
@@ -24,6 +24,7 @@ export function PrefetchPages() {
       const a = (e.target as Element | null)?.closest?.("a[href]") as HTMLAnchorElement | null;
       if (!a || a.origin !== location.origin) return;
       prefetchRoute(a.pathname);
+      warmPageData(a.pathname);
     };
     const events = ["pointerover", "focusin", "touchstart"] as const;
     for (const name of events) document.addEventListener(name, onIntent, { passive: true });
@@ -49,6 +50,13 @@ export function PrefetchPages() {
   useEffect(() => {
     if (!userId || !/^\/exams\/[^/]+\/checkin$/.test(pathname)) return;
     return whenIdle(() => prefetchRoute("/attempts/x/session"));
+  }, [userId, pathname]);
+
+  // While an exam is open, load the result page's code (a small file) once, so that when the exam ends — by Submit, by the clock or
+  // because of a violation — the student is not left waiting for it. This is the only thing fetched during an exam.
+  useEffect(() => {
+    if (!userId || !inExam(pathname)) return;
+    return whenIdle(() => prefetchRoute("/attempts/x/result"));
   }, [userId, pathname]);
 
   return null;

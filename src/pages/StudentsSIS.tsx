@@ -9,7 +9,7 @@ import {
 import { AdminShell } from "@/components/AdminShell";
 import { PageHeader } from "@/components/PageHeader";
 import { ErrorBanner } from "@/components/ui";
-import { api } from "@/lib/api";
+import { api, getSwr } from "@/lib/api";
 import { csvCell } from "@shared/csvSafe";
 import { initials, timeAgo } from "@/lib/format";
 import type { StudentTrend as StudentTrendData, SubjectTrend as SubjectTrendItem } from "@shared/types";
@@ -94,8 +94,8 @@ export function StudentsSIS() {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    api.get<{ students: StudentRow[]; classes: ClassInfo[]; totals: Totals }>("/admin/students")
-      .then(setData).catch((e) => setError((e as Error).message));
+    getSwr<{ students: StudentRow[]; classes: ClassInfo[]; totals: Totals }>("/admin/students", setData)
+      .catch((e) => setError((e as Error).message));
   }, []);
 
   // Build class folders
