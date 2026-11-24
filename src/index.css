@@ -426,6 +426,6 @@ body.exam-lockdown textarea {
 html, a, button, summary, select, label, input[type="checkbox"], input[type="radio"], input[type="range"], input[type="button"], input[type="submit"], input[type="reset"], input[type="file"],
 [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="option"], [role="switch"], [role="checkbox"], [role="radio"],
 [class*="cursor-pointer"], [class*="cursor-not-allowed"], [class*="cursor-default"], .btn, .btn-primary, .btn-outline, .btn-danger {
-  cursor: url("/cursors/pointer.png") 5 4, auto !important;
-  cursor: image-set(url("/cursors/pointer.png") 1x, url("/cursors/pointer@2x.png") 2x) 5 4, auto !important;
+  cursor: url("/cursors/pointer.png") 4 3, auto !important;
+  cursor: image-set(url("/cursors/pointer.png") 1x, url("/cursors/pointer@2x.png") 2x) 4 3, auto !important;
 }
