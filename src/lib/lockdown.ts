@@ -50,6 +50,7 @@ export function useExamLockdown({
   const [fullscreen, setFullscreen] = useState(
     typeof document !== "undefined" && !!document.fullscreenElement,
   );
+  const [hasEnteredFullscreen, setHasEnteredFullscreen] = useState(false);
   const [obscured, setObscured] = useState(false);
   // A second monitor lets a candidate read off-screen while the exam keeps focus
   // and stays fullscreen — surfaced as a blocking state, not just a flag.
@@ -80,25 +81,35 @@ export function useExamLockdown({
   const clearObscured = useCallback(() => setObscured(false), []);
 
   useEffect(() => {
-    if (!active) return;
+    if (!active) {
+      setHasEnteredFullscreen(false);
+      return;
+    }
     activeSinceRef.current = Date.now();
     let awayNoted = false; // the start-up window records a focus loss once as information, not on every heartbeat
+    // Nothing is watched until the student has actually been in fullscreen (when the exam requires it): the screen asking them to
+    // go fullscreen is not a violation. After that, the first moments are still held back by the start window above.
+    let wasFullscreen = !!document.fullscreenElement;
+    let entered = wasFullscreen;
+    setHasEnteredFullscreen(entered);
+    const monitoring = () => !rulesRef.current.fullscreen || entered;
+    const report = (e: LockdownEvent) => { if (monitoring()) emit(e); };
 
     const onCopy = (e: ClipboardEvent) => {
       if (!rulesRef.current.blockCopyPaste) return;
       e.preventDefault();
       e.clipboardData?.setData("text/plain", "");
-      emit({ type: "copy_attempt", severity: "warning", message: "Copying is disabled during this exam." });
+      report({ type: "copy_attempt", severity: "warning", message: "Copying is disabled during this exam." });
     };
     const onCut = (e: ClipboardEvent) => {
       if (!rulesRef.current.blockCopyPaste) return;
       e.preventDefault();
-      emit({ type: "copy_attempt", severity: "warning", message: "Cut is disabled during this exam." });
+      report({ type: "copy_attempt", severity: "warning", message: "Cut is disabled during this exam." });
     };
     const onPaste = (e: ClipboardEvent) => {
       if (!rulesRef.current.blockCopyPaste) return;
       e.preventDefault();
-      emit({ type: "paste_attempt", severity: "warning", message: "Pasting is disabled during this exam." });
+      report({ type: "paste_attempt", severity: "warning", message: "Pasting is disabled during this exam." });
     };
     const blockSelection = (e: Event) => { if (rulesRef.current.blockCopyPaste) e.preventDefault(); };
 
@@ -117,7 +128,7 @@ export function useExamLockdown({
         try { void navigator.clipboard?.writeText(""); } catch { /* needs focus */ }
         setObscured(true);
         window.setTimeout(() => setObscured(false), 1500);
-        emit({ type: "screenshot_attempt", severity: "high", message: "Screenshot / screen-capture shortcut detected." });
+        report({ type: "screenshot_attempt", severity: "high", message: "Screenshot / screen-capture shortcut detected." });
         e.preventDefault();
         return;
       }
@@ -125,13 +136,13 @@ export function useExamLockdown({
         // Developer tools / view source / print / save
         if (e.key === "F12" || (mod && e.shiftKey && ["i", "j", "c"].includes(k)) || (mod && ["u", "p", "s"].includes(k))) {
           e.preventDefault();
-          emit({ type: "shortcut_blocked", severity: "high", message: "A restricted keyboard shortcut was blocked." });
+          report({ type: "shortcut_blocked", severity: "high", message: "A restricted keyboard shortcut was blocked." });
           return;
         }
       }
       if (rulesRef.current.blockCopyPaste && mod && ["c", "x", "v", "a"].includes(k)) {
         e.preventDefault();
-        emit({ type: "shortcut_blocked", severity: "warning", message: `Shortcut ${e.metaKey ? "⌘" : "Ctrl"}+${k.toUpperCase()} is disabled.` });
+        report({ type: "shortcut_blocked", severity: "warning", message: `Shortcut ${e.metaKey ? "⌘" : "Ctrl"}+${k.toUpperCase()} is disabled.` });
       }
     };
 
@@ -139,11 +150,11 @@ export function useExamLockdown({
     // records a flag. `visibilitychange` catches tab/minimise; window `blur`
     // catches alt-tab and desktop switches where the tab stays "visible".
     const flagAway = (message: string) => {
-      if (!rulesRef.current.tabSwitchDetection) return;
+      if (!monitoring() || !rulesRef.current.tabSwitchDetection) return;
       if (settling()) {
         // Still settling in: don't blank the exam or count it. If the student really is away once the window is over, the next
         // heartbeat flags it as usual.
-        if (!awayNoted) { awayNoted = true; emit({ type: "tab_blur", severity: "info", message: startNote(message) }); }
+        if (!awayNoted) { awayNoted = true; report({ type: "tab_blur", severity: "info", message: startNote(message) }); }
         return;
       }
       setObscured(true);
@@ -151,7 +162,7 @@ export function useExamLockdown({
       if (awayFlaggedRef.current && t - lastAwayFlagAtRef.current < REFLAG_INTERVAL_MS) return;
       awayFlaggedRef.current = true;
       lastAwayFlagAtRef.current = t;
-      emit({ type: "tab_blur", severity: "high", message });
+      report({ type: "tab_blur", severity: "high", message });
     };
     const onHide = () => { if (document.hidden) flagAway("Candidate switched away from the exam (tab hidden or minimised)."); };
     const onBlur = () => flagAway("Candidate switched to another window, app or desktop.");
@@ -159,11 +170,17 @@ export function useExamLockdown({
     const onFsChange = () => {
       const fs = !!document.fullscreenElement;
       setFullscreen(fs);
-      if (!fs && rulesRef.current.fullscreen) {
+      if (fs) {
+        entered = true;
+        setHasEnteredFullscreen(true);
+      }
+      const exited = wasFullscreen && !fs; // only a real step out of fullscreen counts, not "was never in it"
+      wasFullscreen = fs;
+      if (exited && rulesRef.current.fullscreen) {
         const message = "Candidate exited fullscreen mode.";
         // The exam page still asks them to go back into fullscreen either way; this only decides whether it counts as a violation.
-        if (settling()) emit({ type: "fullscreen_exit", severity: "info", message: startNote(message) });
-        else emit({ type: "fullscreen_exit", severity: "high", message });
+        if (settling()) report({ type: "fullscreen_exit", severity: "info", message: startNote(message) });
+        else report({ type: "fullscreen_exit", severity: "high", message });
       }
     };
 
@@ -182,15 +199,16 @@ export function useExamLockdown({
     let extendedAtStart = false; // seen while the exam was starting: only counts if it's still there once the window is over
     const checkDisplays = () => {
       if (!rulesRef.current.tabSwitchDetection) { setExtraDisplay(false); return; }
+      if (!monitoring()) return;
       const ext = !!scr.isExtended;
       setExtraDisplay(ext); // the exam is blocked straight away either way; the screen tells them to disconnect it
       const message = "A second display was detected — disconnect extra monitors to continue.";
       if (ext && !wasExtended) {
-        if (settling()) { extendedAtStart = true; emit({ type: "multi_monitor", severity: "info", message: startNote(message) }); }
-        else emit({ type: "multi_monitor", severity: "high", message });
+        if (settling()) { extendedAtStart = true; report({ type: "multi_monitor", severity: "info", message: startNote(message) }); }
+        else report({ type: "multi_monitor", severity: "high", message });
       } else if (ext && extendedAtStart && !settling()) {
         extendedAtStart = false;
-        emit({ type: "multi_monitor", severity: "high", message: "A second display is still connected." });
+        report({ type: "multi_monitor", severity: "high", message: "A second display is still connected." });
       }
       if (!ext) extendedAtStart = false;
       wasExtended = ext;
@@ -202,8 +220,9 @@ export function useExamLockdown({
     // exam) — close it and flag it.
     const docPip = document as Document & { pictureInPictureElement?: Element | null; exitPictureInPicture?: () => Promise<void> };
     const heartbeat = () => {
+      if (!monitoring()) return;
       if (docPip.pictureInPictureElement && rulesRef.current.tabSwitchDetection) {
-        emit({ type: "tab_blur", severity: "high", message: "Picture-in-Picture was opened over the exam." });
+        report({ type: "tab_blur", severity: "high", message: "Picture-in-Picture was opened over the exam." });
         try { void docPip.exitPictureInPicture?.(); } catch { /* ignore */ }
       }
       if (document.hidden || !document.hasFocus()) {
@@ -249,5 +268,5 @@ export function useExamLockdown({
     };
   }, [active, emit]);
 
-  return { fullscreen, obscured, extraDisplay, requestFullscreen, clearObscured };
+  return { fullscreen, hasEnteredFullscreen, obscured, extraDisplay, requestFullscreen, clearObscured };
 }

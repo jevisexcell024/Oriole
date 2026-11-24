@@ -881,6 +881,8 @@ export interface ProctorEvent {
   id: string;
   attemptId: string;
   type: ProctorEventType;
+  /** Fullscreen exit saved while the attempt was still open, before any finalization. */
+  recordedDuringAttempt?: boolean;
   severity: Severity;
   message: string;
   at: string;

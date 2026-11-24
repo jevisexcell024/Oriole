@@ -41,8 +41,9 @@ function arrAnswer(value: string, len: number): string[] {
   return Array.from({ length: len }, (_, i) => a[i] ?? "");
 }
 
-/** What the server sends when the exam opens (see examPackage.ts — the same shape is what gets saved on the computer). */
-type LoadResp = ExamLoad;
+/** What the server sends when the exam opens (see examPackage.ts — the same shape is what gets saved on the computer), plus the
+ *  server's own count of confirmed violations so far (so a reload starts from the true number). */
+type LoadResp = ExamLoad & { flagCount?: number; integrity?: number };
 
 /** Text-size steps offered on the exam page, and where the choice is remembered. */
 const TEXT_SCALES = [1, 1.15, 1.3, 1.5] as const;
@@ -68,8 +69,15 @@ export function Session() {
   const ld = data?.exam.lockdown;
   const violationLimit = ld?.violationLimit ?? 0;
 
+  const pendingFlags = useRef(new Set<Promise<void>>());
+  const [flagDeliveryFailed, setFlagDeliveryFailed] = useState(false);
   const [violationCount, setViolationCount] = useState(0);
   const [integrity, setIntegrity] = useState(100);
+  // Read by `onEvent` (which is created once) to tell whether the next violation could end the exam.
+  const violationCountRef = useRef(0);
+  violationCountRef.current = violationCount;
+  const violationLimitRef = useRef(0);
+  violationLimitRef.current = violationLimit;
   // `keep`: stays until the exam ends. Other banners (a warning) fade after BANNER_MS so an old warning is not left on the page.
   const [banner, setBanner] = useState<{ msg: string; level: "warn" | "crit"; keep?: boolean } | null>(null);
   const [flagged, setFlagged] = useState<Set<string>>(new Set());
@@ -99,9 +107,6 @@ export function Session() {
   // updates without a separate polling request.
   const useBatching = bandwidth.tier !== "high" && proctored;
 
-  // Ref for submit function to avoid forward reference issues with callbacks
-  const submitRef = useRef<(auto?: boolean) => Promise<void>>(undefined);
-
   // Handler for control state updates from batched responses
   const handleControlUpdate = useCallback((c: ControlState) => {
     if (c.terminated && !submittedRef.current) {
@@ -120,20 +125,14 @@ export function Session() {
     setData((d) => (d && d.deadlineAt !== c.deadlineAt ? { ...d, deadlineAt: c.deadlineAt, serverNow: c.serverNow } : d));
   }, [attemptId, navigate]);
 
-  // Handler for auto-submit from batch response (violation limit reached)
-  const handleBatchAutoSubmit = useCallback(() => {
-    if (!submittedRef.current) {
-      setBanner({ msg: "Violation limit reached — your exam is being submitted automatically.", level: "crit", keep: true });
-      submitRef.current?.(true);
-    }
-  }, []);
+  // The latest submit function, for timers and callbacks that must not be recreated whenever submit is (see the note above `submit`).
+  const submitRef = useRef<(auto?: boolean) => Promise<void>>(undefined);
 
   const batch = useBatchedUploader({
     attemptId: attemptId ?? "",
     tier: bandwidth.tier,
     enabled: useBatching && !!attemptId && !!data,
     onControlUpdate: handleControlUpdate,
-    onAutoSubmit: handleBatchAutoSubmit,
     onFlushComplete: (success, latencyMs) => {
       if (success) bandwidth.reportSuccess(latencyMs);
       else bandwidth.reportFailure();
@@ -213,28 +212,61 @@ export function Session() {
     // Paused (rest break) or just resumed: nothing counts. The server ignores these too.
     if (pausedRef.current || Date.now() < graceUntilRef.current) return;
 
-    // Use batched upload when in low bandwidth mode, otherwise beacon for reliability
-    if (useBatching) {
-      batch.queueEvent({ type: e.type, severity: e.severity, message: e.message });
-    } else {
-      // Beacon/keepalive delivery so a flag that triggers an immediate auto-submit
-      // (and unmounts this page) is still recorded server-side rather than aborted.
+    if (e.severity === "info") {
       sendBeaconJson(`/attempts/${attemptId}/proctor-event`, e);
+      return;
     }
 
-    if (e.severity === "info") return;
-    setIntegrity((s) => Math.max(0, s - (e.severity === "high" ? 12 : 5)));
-    setViolationCount((c) => c + 1);
-  }, [attemptId, useBatching, batch]);
+    // If this violation could be the one that ends the exam (zero tolerance, or one short of the limit), cover the screen with
+    // "Submitting…" right away instead of leaving the exam sitting there until the server answers. If the server then says it did
+    // not end the exam (for example the flag was not counted), the screen goes away again.
+    const mayEndExam = violationLimitRef.current <= 0 || violationCountRef.current + 1 >= violationLimitRef.current;
+    if (mayEndExam) setAutoSubmitting(true);
 
-  const { videoRef, cameraReady, faceStatus, error: cameraError } = useProctoring({ active: !!data && proctored && (ld?.webcam ?? true), onEvent, audioMonitoring: ld?.audioMonitoring && !reader.speaking });
+    // Violations need an acknowledgement even when other proctor data is batched.
+    const delivery = api.post<{
+      counted?: boolean;
+      flagCount?: number;
+      integrity?: number;
+      autoSubmitted?: boolean;
+      terminationReason?: string;
+    }>(`/attempts/${attemptId}/proctor-event`, e).then((receipt) => {
+      const { flagCount, integrity } = receipt;
+      if (receipt.counted && flagCount !== undefined && integrity !== undefined) {
+        // Responses can reach the browser in a different order than the writes.
+        setViolationCount((current) => Math.max(current, flagCount));
+        setIntegrity((current) => Math.min(current, integrity));
+      }
+      if (receipt.autoSubmitted && !submittedRef.current) {
+        submittedRef.current = true;
+        document.exitFullscreen?.().catch(() => {});
+        navigate(`/attempts/${attemptId}/result`, { replace: true, state: { terminated: true, reason: receipt.terminationReason } });
+      } else if (mayEndExam && !submittedRef.current) {
+        setAutoSubmitting(false); // it did not end the exam after all
+      }
+    }).catch(() => {
+      setFlagDeliveryFailed(true);
+      if (mayEndExam && !submittedRef.current) setAutoSubmitting(false);
+    }).finally(() => pendingFlags.current.delete(delivery));
+    pendingFlags.current.add(delivery);
+  }, [attemptId, navigate]);
+
+  // The camera and sound checks ask `onCameraEvent`, which is created once and reads whether fullscreen has been entered through a
+  // ref, so those checks are not restarted every time the page re-renders. Nothing is watched until fullscreen has been entered.
+  const canMonitorRef = useRef(true);
+  const onCameraEvent = useCallback((event: LockdownEvent) => {
+    if (canMonitorRef.current) onEvent(event);
+  }, [onEvent]);
+  const { videoRef, cameraReady, faceStatus, error: cameraError } = useProctoring({
+    active: !!data && proctored && (ld?.webcam ?? true),
+    onEvent: onCameraEvent,
+    audioMonitoring: ld?.audioMonitoring && !reader.speaking,
+  });
   // While the browser's camera prompt is still open it holds the focus; the start-up window (shared/startGrace.ts) waits for it.
   const awaitingCamera = proctored && (ld?.webcam ?? true) && !cameraReady && !cameraError;
   const lockdown = useExamLockdown({ active: !!data && proctored, onEvent, rules: ld, holdFlags: awaitingCamera });
-  // Until the student has been in fullscreen once, the screen asks them to enter it (nothing has been recorded); only after that
-  // does it say they left it.
-  const [everFullscreen, setEverFullscreen] = useState(false);
-  useEffect(() => { if (lockdown.fullscreen) setEverFullscreen(true); }, [lockdown.fullscreen]);
+  const canMonitor = !(ld?.fullscreen ?? true) || lockdown.hasEnteredFullscreen;
+  canMonitorRef.current = canMonitor;
   const geo = useGeofenceMonitor({
     active: !!data && proctored && !!ld?.requireGeofence && !!ld?.geofenceContinuousMonitoring,
     attemptId, intervalSec: ld?.geofenceCheckIntervalSec ?? 60,
@@ -262,6 +294,9 @@ export function Session() {
         return;
       }
       setData(d);
+      // The server's own count of confirmed violations, so a reload starts from the true number (absent in a copy kept on this computer).
+      if (d.flagCount !== undefined) setViolationCount(d.flagCount);
+      if (d.integrity !== undefined) setIntegrity(d.integrity);
       // Server answers, then answers kept on this computer, then any locally-buffered writes from a previous
       // session (crash/reload recovery) take precedence as the newer values.
       const persisted = sync.loadPersisted();
@@ -331,8 +366,12 @@ export function Session() {
       ]);
       if (!saved || !recovered) { await finishLater(); return; }
 
+      // Every violation the student triggered must reach the server before the exam is graded, so that a confirmed one is always
+      // recorded as happening during the exam.
+      await Promise.all(pendingFlags.current);
+      let attempt: Attempt;
       try {
-        await api.post(`/attempts/${attemptId}/submit`);
+        ({ attempt } = await api.post<{ attempt: Attempt }>(`/attempts/${attemptId}/submit`));
       } catch (e) {
         if (isNetworkFailure(e)) { await finishLater(); return; }
         throw e;
@@ -342,7 +381,7 @@ export function Session() {
       await offlineSync.cleanup();
 
       if (document.fullscreenElement) await document.exitFullscreen().catch(() => {});
-      navigate(`/attempts/${attemptId}/result`, { replace: true, state: { auto, justSubmitted: true } });
+      navigate(`/attempts/${attemptId}/result`, { replace: true, state: { auto, justSubmitted: true, terminated: attempt.terminated, reason: attempt.terminationReason } });
     } catch (e) {
       submittedRef.current = false;
       setError(e instanceof Error ? e.message : "Could not submit.");
@@ -436,19 +475,14 @@ export function Session() {
     return () => { alive = false; if (timer) clearTimeout(timer); };
   }, [data, attemptId, navigate, useBatching]);
 
-  // Violation escalation → auto-submit. A limit of 0 means zero tolerance:
-  // the first violation submits immediately with no prior warning.
+  // Only the server enforces the configured limit, using saved violations.
   useEffect(() => {
     if (violationCount === 0) return;
     // Setting the very same banner again must not count as a change (a new object every time would re-render the page again).
     const show = (msg: string, level: "warn" | "crit", keep?: boolean) =>
       setBanner((cur) => (cur && cur.msg === msg && cur.level === level && cur.keep === keep ? cur : { msg, level, keep }));
-    if (violationLimit === 0) {
-      show("Malpractice detected — your exam is being submitted.", "crit", true);
-      void submitRef.current?.(true);
-    } else if (violationCount >= violationLimit) {
-      show("Violation limit reached — your exam is being submitted automatically.", "crit", true);
-      void submitRef.current?.(true);
+    if (violationCount >= Math.max(1, violationLimit)) {
+      show(violationLimit === 0 ? "Malpractice detected — your exam is being submitted." : "Violation limit reached — your exam is being submitted.", "crit", true);
     } else if (violationCount === violationLimit - 1) {
       show(`Final warning — one more violation will auto-submit your exam (${violationCount}/${violationLimit}).`, "crit");
     } else {
@@ -543,27 +577,19 @@ export function Session() {
     };
   }, [proctored, cameraReady, attemptId, ld, videoRef, bandwidth, useBatching, batch]);
 
-  // Record (but don't auto-submit on) private-browsing — heuristic, so it's
-  // logged for the proctor rather than trusted to end the exam. The hard block
-  // lives at check-in. Runs once when a proctored attempt loads.
+  // Check-in has the hard block. Keep the existing server policy if the
+  // heuristic also detects private browsing during the session.
+  const readyForPrivateCheck = !!data && proctored && canMonitor;
   useEffect(() => {
-    if (!data || !proctored || !attemptId) return;
+    if (!readyForPrivateCheck || !attemptId) return;
     let done = false;
     detectIncognito().then((isPrivate) => {
       if (isPrivate && !done) {
-        const event = {
-          type: "incognito" as const, severity: "high" as const,
-          message: "Private / incognito browsing detected during the exam.",
-        };
-        if (useBatching) {
-          batch.queueEvent(event);
-        } else {
-          sendBeaconJson(`/attempts/${attemptId}/proctor-event`, event);
-        }
+        onEvent({ type: "incognito", severity: "high", message: "Private / incognito browsing detected during the exam." });
       }
     });
     return () => { done = true; };
-  }, [data, proctored, attemptId]);
+  }, [readyForPrivateCheck, attemptId, onEvent]);
 
   const saveAnswer = (questionId: string, value: string) => {
     if (submittedRef.current) return;
@@ -677,14 +703,14 @@ export function Session() {
       {proctored && (ld?.fullscreen ?? true) && !lockdown.fullscreen && (
         <div className="fixed inset-0 z-50 flex flex-col items-center justify-center gap-4 bg-[var(--color-navy)] text-white">
           <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-[var(--card)]/15"><Lock className="h-7 w-7" /></div>
-          <p className="text-xl font-bold">{everFullscreen ? "This exam is locked to fullscreen" : "Enter fullscreen to begin"}</p>
+          <p className="text-xl font-bold">{lockdown.hasEnteredFullscreen ? "This exam is locked to fullscreen" : "Enter fullscreen to begin"}</p>
           <p className="max-w-md text-center text-sm text-white/70">
-            {everFullscreen
+            {lockdown.hasEnteredFullscreen
               ? "You left fullscreen mode. Re-enter fullscreen to continue your exam — your time keeps running and this was recorded."
               : "This exam is taken in fullscreen. Click the button to go into fullscreen and continue — your time keeps running. Nothing has been recorded against you."}
           </p>
           <button onClick={lockdown.requestFullscreen} className="btn btn-primary mt-1 h-11">
-            <Maximize className="h-4 w-4" /> {everFullscreen ? "Return to fullscreen" : "Enter fullscreen"}
+            <Maximize className="h-4 w-4" /> {lockdown.hasEnteredFullscreen ? "Return to fullscreen" : "Enter fullscreen"}
           </button>
         </div>
       )}
@@ -749,6 +775,10 @@ export function Session() {
       </header>
 
       {error && <div role="alert" className="mx-auto mt-3 max-w-6xl px-4 text-rose-400">{error}</div>}
+
+      {flagDeliveryFailed && proctored && (
+        <div role="status" className="mx-auto mt-3 max-w-6xl px-4 text-amber-400">The server did not confirm one or more violations. The count shows confirmed violations only.</div>
+      )}
 
       {banner && proctored && (
         <div className={clsx("mx-auto mt-3 flex max-w-6xl items-center gap-2 rounded-xl px-4 py-3 text-sm font-medium",
