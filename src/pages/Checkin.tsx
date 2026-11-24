@@ -5,6 +5,7 @@ import {
 } from "lucide-react";
 import { Shell } from "@/components/Shell";
 import { api } from "@/lib/api";
+import { startExam } from "@/lib/startExam";
 import { useT } from "@/lib/i18n";
 import { useProctoring } from "@/lib/proctoring";
 import { useGeofence } from "@/lib/geofence";
@@ -168,20 +169,22 @@ export function Checkin() {
     setStarting(true);
     setError(null);
     try {
-      await api.post(`/registrations/${data.registration.id}/checkin`, {
-        studentRef: studentRef.trim(),
-        accepted: agreementOk,
-        verificationPhoto: photo,
-        idDocumentPhoto: idPhoto,
-        roomScan: roomScan ?? undefined,
-        examCode: requireExamCode ? examCode.trim() : undefined,
+      const { attempt } = await startExam({
+        fullscreen: proctored && (ld?.fullscreen ?? true),
+        checkIn: async () => {
+          await api.post(`/registrations/${data.registration.id}/checkin`, {
+            studentRef: studentRef.trim(),
+            accepted: agreementOk,
+            verificationPhoto: photo,
+            idDocumentPhoto: idPhoto,
+            roomScan: roomScan ?? undefined,
+            examCode: requireExamCode ? examCode.trim() : undefined,
+          });
+        },
+        createAttempt: () => api.post<{ attempt: Attempt; questions: PublicQuestion[] }>("/attempts", {
+          registrationId: data.registration.id,
+        }),
       });
-      const { attempt } = await api.post<{ attempt: Attempt; questions: PublicQuestion[] }>("/attempts", {
-        registrationId: data.registration.id,
-      });
-      if (proctored && (ld?.fullscreen ?? true)) {
-        try { await document.documentElement.requestFullscreen(); } catch { /* user can decline */ }
-      }
       navigate(`/attempts/${attempt.id}/session`, { replace: true });
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not start the exam.");
