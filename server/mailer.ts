@@ -1,6 +1,7 @@
 import { nanoid } from "nanoid";
 import type { EmailMessage } from "../shared/types.ts";
 import { emailStore } from "./db.ts";
+import { env } from "./env.ts";
 
 const now = () => new Date().toISOString();
 
@@ -97,6 +98,8 @@ export function esc(value: unknown): string {
 
 // Inline styles only — most email clients strip <head> stylesheets.
 export function buildHtml(bodyHtml: string, to: string): string {
+  // The logo is a PNG (email apps do not show SVG) served from the site itself. If an app blocks pictures, the styled word shows instead.
+  const home = esc(env.appUrl);
   return `<!DOCTYPE html>
 <html lang="en">
 <head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light"></head>
@@ -106,8 +109,8 @@ export function buildHtml(bodyHtml: string, to: string): string {
     <table role="presentation" cellpadding="0" cellspacing="0" style="max-width:560px;width:100%;background:#ffffff;border-radius:8px;overflow:hidden">
       <tr>
         <td style="background:#111110;padding:20px 28px">
-          <span style="font-size:20px;font-weight:700;color:#c6ff34;letter-spacing:-.3px">Oriole</span>
-          <span style="font-size:12px;color:#6b7280;margin-left:8px">Secure Examinations</span>
+          <a href="${home}" style="text-decoration:none"><img src="${home}/email-logo.png" width="120" height="35" alt="Oriole" style="display:inline-block;vertical-align:middle;border:0;font-size:20px;font-weight:700;color:#c6ff34;letter-spacing:-.3px"></a>
+          <span style="font-size:12px;color:#6b7280;margin-left:10px;vertical-align:middle">Secure Examinations</span>
         </td>
       </tr>
       <tr>

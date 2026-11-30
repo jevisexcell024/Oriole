@@ -16,7 +16,7 @@
  * (POST /api/deliver, using the per-exam delivery token kept next to the answers in IndexedDB). The same rules as
  * src/lib/delivery.ts, in plain JavaScript because a worker can't import the app's code.
  */
-const CACHE = "orcalis-static-v1";
+const CACHE = "orcalis-static-v2"; // v2: the new Oriole logo and app icons replace the cached ones
 const EXAM_MEDIA_CACHE = "orcalis-exam-media-v1";
 const SYNC_TAG = "orcalis-deliver";
 const SHELL = ["/", "/index.html", "/icon-192.png", "/icon-512.png", "/shield.svg"];

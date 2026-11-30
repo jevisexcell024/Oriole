@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { ShieldCheck, Loader2, Mail, Lock, ArrowRight, Eye, EyeOff } from "lucide-react";
 import { useSuperAdminAuth } from "@/lib/superAdminAuth";
-import { BrandMark } from "@/components/BrandMark";
+import { BrandLogo } from "@/components/BrandMark";
 import { useT } from "@/lib/i18n";
 
 const LIME = "#c6ff34";
@@ -43,14 +43,9 @@ export function SuperAdminLogin() {
   return (
     <div className="flex min-h-screen items-center justify-center bg-black px-4 py-10">
       <div className="w-full max-w-sm">
-        <div className="flex items-center justify-center gap-3">
-          <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-white/[0.04] p-1.5 ring-1 ring-white/10">
-            <BrandMark className="h-full w-full object-contain" />
-          </span>
-          <span className="leading-tight">
-            <span className="block text-[17px] font-extrabold tracking-tight text-white">Oriole</span>
-            <span className="block text-[10px] font-semibold uppercase tracking-[0.22em]" style={{ color: LIME }}>{t("sad.platformConsole")}</span>
-          </span>
+        <div className="flex flex-col items-center gap-2.5">
+          <BrandLogo tone="light" className="h-11 w-auto" />
+          <span className="block text-[10px] font-semibold uppercase tracking-[0.22em]" style={{ color: LIME }}>{t("sad.platformConsole")}</span>
         </div>
 
         <div className="mt-8 rounded-2xl border border-white/10 bg-[#0E0E0D] px-7 py-8">

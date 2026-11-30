@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { BrandMark } from "@/components/BrandMark";
+import { BrandLogo } from "@/components/BrandMark";
 import { useT } from "@/lib/i18n";
 import { api } from "@/lib/api";
 
@@ -41,8 +41,7 @@ export function MaintenancePage({ message }: { message: string }) {
       <div className="absolute inset-0 bg-gradient-to-b from-[#0E0E0D]/70 via-[#0E0E0D]/60 to-[#0E0E0D]" aria-hidden="true" />
 
       <div className="relative z-10 flex max-w-md flex-col items-center">
-        <BrandMark className="h-14 w-14 rounded-2xl shadow-lg" />
-        <p className="mt-4 text-lg font-bold tracking-tight text-white">Oriole</p>
+        <BrandLogo tone="light" className="h-14 w-auto" />
 
         <h1 className="mt-8 text-2xl font-bold text-white">{t("maint.title")}</h1>
         <p className="mt-2 text-sm text-white/60">{t("maint.subtitle")}</p>
