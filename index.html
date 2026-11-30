@@ -2,13 +2,13 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/oriole-icon.svg" />
+    <link rel="icon" type="image/svg+xml" href="/oriole-app-icon.svg" />
     <link rel="alternate icon" href="/icon-192.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <!-- PWA: installable app -->
     <link rel="manifest" href="/manifest.webmanifest" />
     <meta name="theme-color" content="#262A16" />
-    <link rel="apple-touch-icon" href="/icon-192.png" />
+    <link rel="apple-touch-icon" href="/apple-icon.png" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -27,9 +27,76 @@
     <style>
       html, body { margin: 0; background: #0E0E0D; }
       html.light, html.light body { background: #E9EADF; }
+      /* The opening animation: Oriole's logo film, over the page while it loads. */
+      #splash { position: fixed; inset: 0; z-index: 2147483000; background: #688961; transition: opacity .5s ease, background-color .45s ease; }
+      #splash video { display: block; width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
+      #splash.gone { opacity: 0; pointer-events: none; }
     </style>
+    <noscript><style>#splash { display: none; }</style></noscript>
   </head>
   <body>
+    <!--
+      The opening animation. It plays once per browser tab (so a refresh does not replay it), never on the exam page itself, and not for people
+      who ask for less motion. A tap or any key skips it. It goes away when the film has ended AND the app has said it is ready
+      (src/main.tsx calls window.__orioleSplash.appReady()); if the film cannot play, or the app never answers, it gives up and goes anyway.
+    -->
+    <div id="splash" aria-hidden="true">
+      <video id="splash-video" muted autoplay playsinline preload="auto" disablepictureinpicture>
+        <source src="/splash/oriole-splash.mp4" type="video/mp4" />
+      </video>
+    </div>
+    <script>
+      (function () {
+        var el = document.getElementById("splash");
+        if (!el) return;
+        var api = { appReady: function () {} };
+        window.__orioleSplash = api;
+        var seen = false;
+        try { seen = sessionStorage.getItem("oriole-splash") === "1"; } catch (e) {}
+        var calm = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        var onExam = /\/attempts\/[^/]+\/(session|receipt)\/?$/.test(location.pathname);
+        if (seen || calm || onExam) { el.parentNode.removeChild(el); return; }
+
+        var video = document.getElementById("splash-video");
+        var videoDone = false, appDone = false, closed = false, started = false;
+        function close() {
+          if (closed) return;
+          closed = true;
+          el.classList.add("gone");
+          window.removeEventListener("keydown", skip, true);
+          setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, 700);
+        }
+        function check() { if (videoDone && appDone) close(); }
+        function skip() { close(); }
+        api.appReady = function () { appDone = true; check(); };
+
+        // The film changes from green to cream at about 1.03 seconds. The page colour follows it, so if the film does not fill the screen
+        // (a phone held upright, a very wide monitor) the empty space is never a different colour from the film.
+        function paint() { el.style.background = video.currentTime >= 1.03 ? "#edf1e0" : "#688961"; }
+        function loop() {
+          paint();
+          if (closed || video.ended) return;
+          if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(loop); else requestAnimationFrame(loop);
+        }
+        video.addEventListener("playing", function () {
+          if (started) return;
+          started = true;
+          try { sessionStorage.setItem("oriole-splash", "1"); } catch (e) {}
+          loop();
+        });
+        video.addEventListener("ended", function () { videoDone = true; paint(); check(); });
+        video.addEventListener("error", close);
+        var src = el.getElementsByTagName("source")[0];
+        if (src) src.addEventListener("error", close);
+        var p = video.play ? video.play() : null;
+        if (p && p.catch) p.catch(close);
+
+        window.addEventListener("keydown", skip, true);
+        el.addEventListener("pointerdown", skip);
+        setTimeout(function () { if (!started) close(); }, 3000);   // the film never started: carry on without it
+        setTimeout(close, 12000);                                   // never hold the site up longer than this
+      })();
+    </script>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

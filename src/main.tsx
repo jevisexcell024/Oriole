@@ -1,4 +1,4 @@
-import { StrictMode, Suspense, lazy, type ComponentType, type ReactNode } from "react";
+import { StrictMode, Suspense, lazy, useEffect, type ComponentType, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from "react-router-dom";
 import "./index.css";
@@ -18,6 +18,16 @@ import { Shell } from "@/components/Shell";
 import { AdminShell } from "@/components/AdminShell";
 import { ContentSkeleton, skeletonForPath } from "@/components/Skeletons";
 import { can, isStaff, landingFor, type Cap } from "@/lib/roles";
+// The opening animation (index.html) stays over the page until the app says it is ready. See the script at the top of index.html.
+declare global { interface Window { __orioleSplash?: { appReady: () => void } } }
+const splashReady = () => window.__orioleSplash?.appReady();
+/** Tells the opening animation that it is known who (if anyone) is signed in, so the page underneath is ready to be shown. */
+function SplashGate() {
+  const { loading } = useAuth();
+  useEffect(() => { if (!loading) splashReady(); }, [loading]);
+  return null;
+}
+
 // Every page is its own chunk. Only Login (the entry route) and the maintenance
 // screen stay in the main bundle; the heavy ones (ExamBuilder, recharts-backed
 // dashboards, Monaco, Super Admin) used to ship to every visitor up front.
@@ -145,11 +155,15 @@ function App() {
   // Super Admin and the public status page stay reachable during maintenance
   // — both server-side (isMaintenanceExempt, server/security.ts) and here.
   const exempt = location.pathname.startsWith("/super-admin") || location.pathname.startsWith("/status") || location.pathname.startsWith("/request-access");
+  const underMaintenance = !!maintenanceMessage && !exempt;
+  // The maintenance page needs no sign-in check, so it is ready at once.
+  useEffect(() => { if (underMaintenance) splashReady(); }, [underMaintenance]);
   if (maintenanceMessage && !exempt) {
     return <MaintenancePage message={maintenanceMessage} />;
   }
   return (
     <AuthProvider>
+      <SplashGate />
       <IdleLogout />
       <DeliveryRunner />
       <PrefetchPages />

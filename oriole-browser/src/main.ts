@@ -81,7 +81,7 @@ function checkDisplays() {
 
 function createWindow(startAt: string) {
   win = new BrowserWindow({
-    width: 1280, height: 800, show: !smoke, backgroundColor: "#0f172a", autoHideMenuBar: true,
+    width: 1280, height: 800, show: !smoke, backgroundColor: "#688961" /* the opening animation's first colour: no dark flash before it plays */, autoHideMenuBar: true,
     title: "Oriole Exam Browser",
     fullscreen: locked, kiosk: locked, alwaysOnTop: locked,
     webPreferences: {
