@@ -5,6 +5,7 @@ import {
 } from "lucide-react";
 import { Shell } from "@/components/Shell";
 import { api } from "@/lib/api";
+import { startExam } from "@/lib/startExam";
 import { useT } from "@/lib/i18n";
 import { useProctoring } from "@/lib/proctoring";
 import { useGeofence } from "@/lib/geofence";
@@ -170,26 +171,27 @@ export function Checkin() {
     if (!data) return;
     setStarting(true);
     setError(null);
-    // Fullscreen has to be asked for straight away, inside this click: browsers only allow it for a few seconds after a click, and
-    // the two requests below can take longer than that on a slow connection or a new computer. Asked afterwards, it was refused
-    // and the exam opened outside fullscreen (with a "you left fullscreen" screen the student hadn't earned).
-    const wantFullscreen = proctored && (ld?.fullscreen ?? true);
-    const fullscreenAsked: Promise<unknown> = wantFullscreen
-      ? Promise.resolve(document.documentElement.requestFullscreen?.()).catch(() => { /* user can decline */ })
-      : Promise.resolve();
     try {
-      await api.post(`/registrations/${data.registration.id}/checkin`, {
-        studentRef: studentRef.trim(),
-        accepted: agreementOk,
-        verificationPhoto: photo,
-        idDocumentPhoto: idPhoto,
-        roomScan: roomScan ?? undefined,
-        examCode: requireExamCode ? examCode.trim() : undefined,
+      // startExam asks for fullscreen straight away, inside this click: browsers only allow it for a few seconds after a click, and the
+      // two requests can take longer than that on a slow connection or a new computer. Asked afterwards, it was refused and the exam
+      // opened outside fullscreen (with a "you left fullscreen" screen the student hadn't earned). It also leaves fullscreen again if
+      // the start fails.
+      const { attempt } = await startExam({
+        fullscreen: proctored && (ld?.fullscreen ?? true),
+        checkIn: async () => {
+          await api.post(`/registrations/${data.registration.id}/checkin`, {
+            studentRef: studentRef.trim(),
+            accepted: agreementOk,
+            verificationPhoto: photo,
+            idDocumentPhoto: idPhoto,
+            roomScan: roomScan ?? undefined,
+            examCode: requireExamCode ? examCode.trim() : undefined,
+          });
+        },
+        createAttempt: () => api.post<{ attempt: Attempt; questions: PublicQuestion[] }>("/attempts", {
+          registrationId: data.registration.id,
+        }),
       });
-      const { attempt } = await api.post<{ attempt: Attempt; questions: PublicQuestion[] }>("/attempts", {
-        registrationId: data.registration.id,
-      });
-      await fullscreenAsked;
       navigate(`/attempts/${attempt.id}/session`, { replace: true });
     } catch (e) {
       // Starting failed: leave fullscreen so the error and the check-in page are visible.
