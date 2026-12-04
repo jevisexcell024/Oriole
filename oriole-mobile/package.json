@@ -1,0 +1,24 @@
+{
+  "name": "oriole-mobile",
+  "version": "1.0.0",
+  "private": true,
+  "description": "The Oriole phone app (Android and iPhone): the student site inside a native shell.",
+  "scripts": {
+    "assets": "capacitor-assets generate --iconBackgroundColor #CDDC29 --iconBackgroundColorDark #CDDC29 --splashBackgroundColor #688961 --splashBackgroundColorDark #688961",
+    "sync": "cap sync",
+    "android": "cap open android",
+    "ios": "cap open ios"
+  },
+  "dependencies": {
+    "@capacitor/android": "^9.0.0",
+    "@capacitor/core": "^9.0.0",
+    "@capacitor/ios": "^9.0.0"
+  },
+  "devDependencies": {
+    "@capacitor/assets": "^4.0.0",
+    "@capacitor/cli": "^9.0.0"
+  },
+  "overrides": {
+    "tar": "^8.0.2"
+  }
+}

@@ -1,0 +1,45 @@
+name: Oriole phone app (Android)
+
+# Builds the Android app in oriole-mobile/ and keeps the installable test file (an APK) as a download on the run's page.
+# Run it by hand from the Actions tab ("Run workflow"), or it runs when something in oriole-mobile/ changes on main.
+# This builds the TEST version (debug). The store version needs the signing key; see oriole-mobile/README.md.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "oriole-mobile/**"
+      - ".github/workflows/oriole-mobile-android.yml"
+
+jobs:
+  android-debug:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: oriole-mobile/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: android-actions/setup-android@v3
+      - name: Install the app tools
+        working-directory: oriole-mobile
+        run: npm ci
+      - name: Copy the settings into the Android project
+        working-directory: oriole-mobile
+        run: npx cap sync android
+      - name: Build the test app (APK)
+        working-directory: oriole-mobile/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oriole-android-test-app
+          path: oriole-mobile/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

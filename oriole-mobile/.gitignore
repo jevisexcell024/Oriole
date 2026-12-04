@@ -1,0 +1,9 @@
+node_modules/
+# signing keys and store credentials must never be committed
+*.jks
+*.keystore
+*.p12
+*.mobileprovision
+*.p8
+keystore.properties
+key.properties

@@ -1,0 +1,36 @@
+{
+  "appId": "com.jevislab.oriole",
+  "appName": "Oriole",
+  "webDir": "www",
+  "backgroundColor": "#688961",
+  "appendUserAgent": "OrioleMobile/1.0",
+  "server": {
+    "url": "https://oriole.jevislab.com",
+    "cleartext": false,
+    "errorPath": "offline.html",
+    "allowNavigation": [
+      "oriole.jevislab.com",
+      "login.microsoftonline.com",
+      "*.microsoftonline.com",
+      "login.live.com",
+      "*.msauth.net",
+      "*.msftauth.net"
+    ]
+  },
+  "android": {
+    "backgroundColor": "#688961",
+    "allowMixedContent": false
+  },
+  "ios": {
+    "backgroundColor": "#688961",
+    "contentInset": "always"
+  },
+  "plugins": {
+    "SplashScreen": {
+      "launchShowDuration": 0,
+      "launchAutoHide": true,
+      "backgroundColor": "#688961",
+      "showSpinner": false
+    }
+  }
+}

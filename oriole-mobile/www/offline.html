@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
+<title>Oriole</title>
+<style>
+  html, body { height: 100%; margin: 0; }
+  body { display: flex; align-items: center; justify-content: center; background: #edf1e0; color: #1b1d12; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; text-align: center; padding: env(safe-area-inset-top) 24px env(safe-area-inset-bottom); box-sizing: border-box; }
+  main { max-width: 340px; }
+  .mark { width: 72px; height: 72px; margin: 0 auto 20px; display: block; }
+  h1 { font-size: 22px; margin: 0 0 8px; }
+  p { font-size: 15px; line-height: 1.5; color: #565b47; margin: 0 0 22px; }
+  button { appearance: none; border: 0; border-radius: 999px; background: #1b1d12; color: #fff; font-size: 16px; font-weight: 700; padding: 14px 28px; min-width: 160px; }
+</style>
+</head>
+<body>
+<main>
+  <!-- the Oriole mark, drawn here so this page needs nothing from the network -->
+  <svg class="mark" viewBox="0 0 300 300" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Oriole">
+    <rect width="300" height="300" rx="66" fill="#CDDC29"/>
+    <g transform="translate(150 150) scale(0.95) translate(-96.5 -105)">
+      <mask id="m" maskUnits="userSpaceOnUse" x="-30" y="12" width="252" height="190"><rect x="-30" y="12" width="252" height="190" fill="#fff"/><circle cx="146.07" cy="63.51" r="11" fill="#000"/></mask>
+      <g mask="url(#m)">
+        <path d="M146.07 63.51 A62 62 0 0 1 108.63 166.40" fill="none" stroke="#111110" stroke-width="46" stroke-linecap="round"/>
+        <path d="M53.93 146.49 A62 62 0 0 1 91.37 43.60" fill="none" stroke="#111110" stroke-width="46" stroke-linecap="round"/>
+        <path d="M34.57 134.05 A14 14 0 0 1 12.66 136.14 A23 23 0 1 0 15.35 164.43 A14 14 0 0 1 37.27 162.35 A23 23 0 1 0 34.57 134.05 Z" fill="#111110"/>
+      </g>
+      <circle cx="204" cy="56" r="16" fill="#111110"/>
+      <path transform="translate(81 86)" d="M0 0 L47 17.5 L27 27 L17.5 47 Z" fill="#111110" stroke="#111110" stroke-width="5" stroke-linejoin="round"/>
+    </g>
+  </svg>
+  <h1>You're offline</h1>
+  <p>Oriole needs the internet. Check your connection, then try again.</p>
+  <button type="button" id="retry">Try again</button>
+</main>
+<script>
+  // This page lives inside the app, so "/" would be the app's own page: go to the real site.
+  document.getElementById("retry").addEventListener("click", function () { location.href = "https://oriole.jevislab.com"; });
+</script>
+</body>
+</html>
