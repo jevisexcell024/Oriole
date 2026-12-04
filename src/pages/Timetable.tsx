@@ -73,7 +73,8 @@ export function Timetable() {
   const [items, setItems] = useState<ExamListItem[] | null>(null);
   const [anns, setAnns] = useState<Ann[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [view, setView] = useState<"week" | "day">("week");
+  // A phone is too narrow for seven columns, so it opens on one day at a time (the Week button is still there).
+  const [view, setView] = useState<"week" | "day">(() => (typeof window !== "undefined" && window.matchMedia("(max-width: 639px)").matches ? "day" : "week"));
   const [cursor, setCursor] = useState(() => new Date());
   const [search, setSearch] = useState("");
   const [active, setActive] = useState<ExamListItem | null>(null);

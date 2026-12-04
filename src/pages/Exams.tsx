@@ -262,10 +262,10 @@ function ExamDetail({ it, now, user, perm, tab, setTab }: {
       </div>
 
       {/* Tabs */}
-      <div className="mt-6 flex gap-5 border-b border-[var(--border)] text-sm">
+      <div className="mt-6 flex gap-5 overflow-x-auto border-b border-[var(--border)] text-sm [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
         {TABS.map((t) => (
           <button key={t} onClick={() => setTab(t)}
-            className={clsx("relative -mb-px border-b-2 pb-2.5 font-semibold transition", tab === t ? "border-brand-500 text-[var(--fg)]" : "border-transparent text-[var(--muted)] hover:text-[var(--fg)]")}>
+            className={clsx("relative -mb-px shrink-0 whitespace-nowrap border-b-2 pb-2.5 font-semibold transition", tab === t ? "border-brand-500 text-[var(--fg)]" : "border-transparent text-[var(--muted)] hover:text-[var(--fg)]")}>
             {TAB_LABEL[t]}
           </button>
         ))}

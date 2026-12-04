@@ -6,6 +6,7 @@ import {
 import { Shell } from "@/components/Shell";
 import { api } from "@/lib/api";
 import { startExam } from "@/lib/startExam";
+import { isMobileDevice } from "@/lib/device";
 import { useT } from "@/lib/i18n";
 import { useProctoring } from "@/lib/proctoring";
 import { useGeofence } from "@/lib/geofence";
@@ -34,7 +35,28 @@ function Row({ icon: Icon, label, hint, state }: { icon: typeof Camera; label: s
   );
 }
 
+/** Exams are taken on a computer. On a phone or tablet this is shown instead of the check-in, so the camera and the other checks never start. */
+function UseAComputer() {
+  const t = useT();
+  return (
+    <Shell>
+      <div className="mx-auto max-w-md rounded-2xl border border-[var(--border)] bg-[var(--card)] p-6 text-center">
+        <span className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-brand-500/15 text-[#5f7d0a]"><ShieldCheck className="h-7 w-7" aria-hidden="true" /></span>
+        <h1 className="mt-4 text-xl font-bold tracking-tight">{t("phone.examTitle")}</h1>
+        <p className="mt-2 text-sm leading-relaxed text-[var(--muted)]">{t("phone.examBody")}</p>
+        <Link to="/exams" className="btn btn-primary mt-6 inline-flex h-11 w-full items-center justify-center gap-2 rounded-full shadow-none">
+          <ArrowLeft className="h-4 w-4" aria-hidden="true" /> {t("phone.examBack")}
+        </Link>
+      </div>
+    </Shell>
+  );
+}
+
 export function Checkin() {
+  return isMobileDevice() ? <UseAComputer /> : <CheckinPage />;
+}
+
+function CheckinPage() {
   const t = useT();
   const { registrationId } = useParams();
   const navigate = useNavigate();

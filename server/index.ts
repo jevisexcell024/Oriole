@@ -24,6 +24,7 @@ import { isStaleAnswer, trustedStamp } from "./answerOrder.ts";
 import { decideIntake } from "./answerIntake.ts";
 import { parseCsvRows } from "../shared/csv.ts";
 import { inStartGrace, isStartGraceType, START_GRACE_NOTE } from "../shared/startGrace.ts";
+import { isMobileUserAgent, MOBILE_EXAM_BLOCKED_MESSAGE } from "../shared/mobileDevice.ts";
 import { sendSms, smsEnabled, smsStatus, recentSms } from "./sms.ts";
 import {
   clearSession, currentUser, issueSession, requireAuth, requireRole, requireRoles, toSafeUser,
@@ -2035,6 +2036,8 @@ app.post("/api/registrations/:id/checkin", requireAuth, async (req, res) => {
   const user = currentUser(req)!;
   const reg = db.data!.registrations.find((r) => r.id === req.params.id && r.candidateId === user.id);
   if (!reg) return res.status(404).json({ error: "Registration not found." });
+  // Exams are taken on a computer: a phone or tablet can't check in (the page shows a message instead; this is the server's own refusal).
+  if (isMobileUserAgent(req.get("user-agent"))) return res.status(403).json({ error: MOBILE_EXAM_BLOCKED_MESSAGE, mobileBlocked: true });
   const exam = db.data!.exams.find((e) => e.id === reg.examId);
   // Real enforcement, not just a client-side nag: a candidate can't check in
   // without the correct code once an exam requires it, even by calling this
@@ -2634,6 +2637,8 @@ app.post("/api/attempts", requireAuth, async (req, res) => {
   const { registrationId } = req.body ?? {};
   const reg = db.data!.registrations.find((r) => r.id === registrationId && r.candidateId === user.id);
   if (!reg) return res.status(404).json({ error: "Registration not found." });
+  // Exams are taken on a computer: a phone or tablet can't start one, even by calling this directly.
+  if (isMobileUserAgent(req.get("user-agent"))) return res.status(403).json({ error: MOBILE_EXAM_BLOCKED_MESSAGE, mobileBlocked: true });
   const exam = db.data!.exams.find((e) => e.id === reg.examId)!;
 
   // Safe Exam Browser: if this exam is bound to SEB, reject any session that
