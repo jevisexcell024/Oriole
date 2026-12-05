@@ -65,6 +65,8 @@
     "esbuild": "^0.28.2"
   },
   "overrides": {
-    "minimatch@>=7 <11": "^11.0.1"
+    "minimatch@>=7 <11": "^11.0.1",
+    "tar": "^8.0.2",
+    "@electron/asar": "^4.3.4"
   }
 }
