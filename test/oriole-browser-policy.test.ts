@@ -1,7 +1,8 @@
 import { describe, it, expect } from "vitest";
+import fs from "node:fs";
 import {
   parseConfig, isAllowedNavigation, parseLaunchArg, findLaunchArg, proofFor, blockedShortcut, isExitShortcut, hashExitPassword,
-  exitPasswordOk, displayProblem, allowedPermission, type KeyInput,
+  exitPasswordOk, displayProblem, allowedPermission, swallowSystemKey, keyGuardArgs, VK, type KeyInput, type SystemKey,
 } from "../oriole-browser/src/policy.ts";
 import { checkOrioleBrowser } from "../server/lockedBrowser.ts";
 import { ORIOLE_PROOF_HEADER, ORIOLE_VERSION_HEADER } from "../shared/orioleBrowser.ts";
@@ -149,5 +150,62 @@ describe("screens and permissions", () => {
 
   it("another site gets nothing, even for the camera", () => {
     expect(allowedPermission("media", "https://evil.example/", cfg)).toBe(false);
+  });
+});
+
+describe("keys Windows handles before any app sees them (Alt+Tab, the Windows key)", () => {
+  const sys = (vkCode: number, mods: Partial<SystemKey> = {}): SystemKey => ({ vkCode, alt: false, ctrl: false, shift: false, ...mods });
+
+  it("swallows Alt+Tab, the Windows key (so Win+Tab too), Alt+Esc, Alt+F4 and Ctrl+Esc", () => {
+    expect(swallowSystemKey(sys(VK.TAB, { alt: true }))).toMatch(/Alt\+Tab/);
+    expect(swallowSystemKey(sys(VK.LWIN))).toMatch(/Windows key/);
+    expect(swallowSystemKey(sys(VK.RWIN))).toMatch(/Windows key/);
+    expect(swallowSystemKey(sys(VK.ESCAPE, { alt: true }))).not.toBeNull();
+    expect(swallowSystemKey(sys(VK.F4, { alt: true }))).not.toBeNull();
+    expect(swallowSystemKey(sys(VK.ESCAPE, { ctrl: true }))).not.toBeNull();
+  });
+
+  it("holding Alt+Shift does not get Tab past it", () => {
+    expect(swallowSystemKey(sys(VK.TAB, { alt: true, shift: true }))).not.toBeNull(); // Alt+Shift+Tab goes backwards through programs
+  });
+
+  it("leaves everything else alone: typing, Tab on its own, Ctrl+Tab, and Task Manager (the way out if anything goes wrong)", () => {
+    expect(swallowSystemKey(sys(VK.TAB))).toBeNull();
+    expect(swallowSystemKey(sys(VK.TAB, { ctrl: true }))).toBeNull();
+    expect(swallowSystemKey(sys(VK.ESCAPE))).toBeNull();
+    expect(swallowSystemKey(sys(VK.ESCAPE, { ctrl: true, shift: true }))).toBeNull(); // Ctrl+Shift+Esc = Task Manager
+    expect(swallowSystemKey(sys(VK.F4))).toBeNull();
+    expect(swallowSystemKey(sys(0x41))).toBeNull(); // the letter A
+  });
+
+  it("the key guard helper's own rules match the ones tested here, and it never records or sends keys", () => {
+    const script = fs.readFileSync(new URL("../oriole-browser/assets/keyguard.ps1", import.meta.url), "utf8");
+    for (const [name, code] of Object.entries({ TAB: "0x09", ESCAPE: "0x1B", F4: "0x73", LWIN: "0x5B", RWIN: "0x5C" })) {
+      expect(script).toContain(`VK_${name} = ${code}`);
+      expect(VK[name as keyof typeof VK]).toBe(parseInt(code, 16));
+    }
+    expect(script).toContain("if (vk == VK_LWIN || vk == VK_RWIN) return true;");
+    expect(script).toContain("if (alt && (vk == VK_TAB || vk == VK_ESCAPE || vk == VK_F4)) return true;");
+    expect(script).toContain("if (ctrl && !shift && !alt && vk == VK_ESCAPE) return true;");
+    expect(script).toContain("OurWindowIsInFront()");                 // only while the exam window is the one in front
+    expect(script).toContain("WaitForExit()");                         // and it stops when the app goes away
+    // It must not write keys anywhere or talk to the network.
+    for (const forbidden of ["Out-File", "Add-Content", "Set-Content", "WriteAllText", "StreamWriter", "Invoke-WebRequest", "Invoke-RestMethod", "Net.Sockets", "WebClient", "HttpClient", "Start-Process", "-EncodedCommand", "FromBase64String"]) {
+      expect(script, forbidden).not.toContain(forbidden);
+    }
+  });
+
+  it("is started with plain, visible arguments (nothing encoded or hidden)", () => {
+    const args = keyGuardArgs("C:\\data\\oriole-keyguard.ps1", 4242, 4242);
+    expect(args).toEqual(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", "C:\\data\\oriole-keyguard.ps1", "-AppPid", "4242", "-ParentPid", "4242"]);
+    expect(args.join(" ")).not.toMatch(/encoded|base64/i);
+  });
+
+  it("is on by default, can be switched off, and is only required when the config says so", () => {
+    expect(cfg.blockSystemKeys).toBe(true);
+    expect(cfg.requireKeyGuard).toBe(false);
+    const off = parseConfig({ startUrl: "https://oriole.school.edu", key: KEY, blockSystemKeys: false, requireKeyGuard: true });
+    expect(off.blockSystemKeys).toBe(false);
+    expect(off.requireKeyGuard).toBe(true);
   });
 });

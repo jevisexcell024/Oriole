@@ -10,6 +10,7 @@ import {
   displayProblem, allowedPermission, type BrowserConfig,
 } from "./policy";
 import { ORIOLE_PROTOCOL, ORIOLE_PROOF_HEADER, ORIOLE_UA_TOKEN, ORIOLE_VERSION_HEADER } from "../../shared/orioleBrowser";
+import { startKeyGuard, type KeyGuard } from "./keyguard";
 
 const PARTITION = "persist:oriole"; // the app's own storage: sign-in, the saved exam and unsent answers survive restarts
 const unpackaged = !app.isPackaged;
@@ -24,6 +25,8 @@ let win: BrowserWindow | null = null;
 let released = false; // the exam is over: the lock-down is off and the window can be closed
 let lastUrl = "";
 let showingBlocked = false;
+let keyGuard: KeyGuard | null = null; // swallows Alt+Tab, the Windows key … while the exam window is in front (see keyguard.ts)
+const stopKeyGuard = () => { keyGuard?.stop(); keyGuard = null; };
 
 function configPath(): string {
   const override = unpackaged ? argValue("config") : undefined;
@@ -163,6 +166,7 @@ ipcMain.on("oriole:finished", (e) => {
   const from = e.senderFrame?.url ?? "";
   if (!win || e.sender !== win.webContents || !isAllowedNavigation(from, cfg)) return;
   released = true;
+  stopKeyGuard(); // the exam is over: Alt+Tab and the Windows key work again
   win.setAlwaysOnTop(false);
   win.setContentProtection(false);
   win.setKiosk(false);
@@ -188,6 +192,16 @@ if (!app.requestSingleInstanceLock()) {
     screen.on("display-removed", checkDisplays);
     const launch = parseLaunchArg(findLaunchArg(process.argv) ?? "", cfg);
     createWindow(launch ?? cfg.startUrl);
+    // Alt+Tab and the Windows key are handled by Windows before any app sees them, so a small helper swallows them (locked mode only).
+    if (locked && cfg.blockSystemKeys) {
+      void (async () => {
+        let source = "";
+        try { source = fs.readFileSync(path.join(__dirname, "..", "assets", "keyguard.ps1"), "utf8"); } catch { /* missing: handled below */ }
+        keyGuard = source ? await startKeyGuard({ scriptSource: source, workDir: path.join(app.getPath("userData"), "keyguard"), appPid: process.pid, log: (m) => console.log(m) }) : null;
+        if (!keyGuard && cfg.requireKeyGuard && !released) showBlocked("This exam needs the keyboard guard, and it could not start on this computer. Please ask your IT team.");
+      })();
+    }
   });
+  app.on("before-quit", stopKeyGuard);
 }
 // (Nothing here ever calls shell.openExternal: the exam can't open other programs, and new windows are refused above.)

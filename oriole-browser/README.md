@@ -10,6 +10,7 @@ Safe Exam Browser, but it is built for Oriole and shares Oriole's offline featur
 - Refuses to run the exam if a **second screen** is connected, and carries on by itself when it is removed.
 - Blocks **screenshots and screen recording** of its window.
 - Blocks developer tools, printing, saving, new tabs/windows, and the full-screen toggle.
+- Swallows **Alt+Tab, the Windows key (so Win+Tab too), Alt+Esc, Alt+F4 and Ctrl+Esc** while the exam window is in front (the *key guard*, below).
 - Lets the camera and microphone work **without a pop-up** (the usual pop-up takes focus and used to cause false flags).
 - Proves itself to the server on every request, so an exam set to "Require the Oriole Exam Browser" **can't be opened in Chrome or Edge**.
 - Keeps its own storage, so the saved exam and any unsent answers survive a restart and can't be cleared from the browser's settings.
@@ -17,8 +18,6 @@ Safe Exam Browser, but it is built for Oriole and shares Oriole's offline featur
 - Staff can quit during an exam with **Ctrl + Alt + Shift + Q** and the exit password.
 
 ### Not built yet
-- Blocking **Alt+Tab and the Windows key** (Windows handles these before any app sees them). Until then, turn on the free Windows kiosk
-  mode (*Assigned Access*) for the exam account on lab computers — together with this app it is the strongest setup.
 - Checking for **prohibited programs** (Zoom, AnyDesk, TeamViewer…) and virtual machines.
 - A background sender that works when the app is closed. Today unsent answers go out the next time the app is opened.
 - Automatic updates.
@@ -85,11 +84,29 @@ On the check-in page a student in Chrome or Edge now sees a button that opens th
 Build again, run `install.ps1` again. Raise `ORIOLE_BROWSER_MIN_VERSION` to force old copies out.
 Change the version in `package.json` before a new build.
 
+## The key guard (Alt+Tab, the Windows key)
+Windows handles these keys before any program sees them, so the exam window can't stop them by itself. In locked mode the app starts a small
+helper, `assets/keyguard.ps1`, that watches the keyboard and **swallows exactly**: the Windows key (so Win+Tab, Win+D, the Start menu …),
+Alt+Tab, Alt+Esc, Alt+F4 and Ctrl+Esc — and **only while the exam window is the one in front**. Everything else passes through, including
+Task Manager (Ctrl+Shift+Esc), which is deliberately left available as the way out if anything goes wrong. It **never records, logs or
+sends a key**, and it stops by itself the moment the app closes. Turn it off with `"blockSystemKeys": false` in `config.json`; make the
+exam refuse to run without it with `"requireKeyGuard": true`.
+
+Things to know:
+- **Some security software blocks it.** A keyboard hook looks like a keylogger to some products (for example Microsoft Defender for
+  Endpoint). If it can't start, the exam carries on without it (unless `requireKeyGuard` is set). Ask IT to allow `oriole-keyguard.ps1`
+  (the app copies it to its data folder when it starts).
+- **Two combinations can't be blocked by any program:** Ctrl+Alt+Del and Win+L (lock the PC).
+- **For lab computers, the stronger option is Windows' own Keyboard Filter** (Windows Enterprise/Education; IT, administrator): it blocks
+  Alt+Tab, Win+Tab, the Windows key and others at the operating-system level, for the exam account, without any helper. See Microsoft's
+  "Keyboard Filter" documentation. Using both together is fine.
+- It has **not been tested on a real keyboard on a managed computer yet** — see "Before an exam" below, step 4b.
 ## Before an exam: a quick test on one lab computer
 1. Install the app. Start it from the desktop shortcut: it should fill the screen and show your Oriole sign-in.
 2. Sign in as a test student and open an exam that requires the Oriole Exam Browser. Check-in should work; in Chrome the same exam is refused.
 3. Plug in a second monitor: the exam pauses with a message, and carries on when it is unplugged.
 4. Try Alt+F4 and F12: nothing happens. Take a screenshot: the app window comes out black.
+4b. Press Alt+Tab, the Windows key and Win+Tab: nothing should happen while the exam is in front. Task Manager (Ctrl+Shift+Esc) should still open.
 5. Finish the exam: the result page appears and the window unlocks so it can be closed.
 6. Staff exit: Ctrl+Alt+Shift+Q, then the exit password.
 

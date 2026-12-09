@@ -13,6 +13,10 @@ export interface BrowserConfig {
   exitPasswordHash?: string;
   /** Other https sites the app may open as pages, e.g. the Microsoft sign-in (login.microsoftonline.com). */
   extraAllowedHosts: string[];
+  /** Swallow Alt+Tab, the Windows key (and so Win+Tab), Alt+Esc, Alt+F4 and Ctrl+Esc while the exam window is in front. On by default. */
+  blockSystemKeys: boolean;
+  /** If true, the exam does not start unless that key guard is running. Off by default: some computers' security software blocks it. */
+  requireKeyGuard: boolean;
 }
 
 const isLocalHost = (host: string) => host === "localhost" || host === "127.0.0.1" || host === "[::1]";
@@ -31,7 +35,7 @@ export function parseConfig(raw: unknown): BrowserConfig {
   const hash = typeof c.exitPasswordHash === "string" ? c.exitPasswordHash.trim().toLowerCase() : "";
   if (hash && !/^[0-9a-f]{64}$/.test(hash)) throw new Error('config.json: "exitPasswordHash" must be a 64-character SHA-256 hex value (see README: how to make one)');
   const extra = Array.isArray(c.extraAllowedHosts) ? c.extraAllowedHosts.map((h) => String(h).trim().toLowerCase()).filter(Boolean) : [];
-  return { startUrl: u.toString(), key, exitPasswordHash: hash || undefined, extraAllowedHosts: extra };
+  return { startUrl: u.toString(), key, exitPasswordHash: hash || undefined, extraAllowedHosts: extra, blockSystemKeys: c.blockSystemKeys !== false, requireKeyGuard: c.requireKeyGuard === true };
 }
 
 /** May the app show this address as a page? Only the school's own Oriole site, and any extra https sites listed in the config. */
@@ -96,6 +100,33 @@ export function exitPasswordOk(password: string, hash: string | undefined): bool
   const a = Buffer.from(hashExitPassword(password));
   const b = Buffer.from(hash.toLowerCase());
   return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+// ── Keys Windows handles before any app sees them (Alt+Tab, the Windows key …) ──
+// Chromium can't stop these, so a small helper (assets/keyguard.ps1, started by keyguard.ts) watches the keyboard and swallows them —
+// only while the Oriole window is the one in front. The rules below are what it must do; the helper repeats them in C#, and
+// test/oriole-browser-policy.test.ts checks that the two lists agree.
+
+/** Windows virtual-key codes the helper cares about. */
+export const VK = { TAB: 0x09, ESCAPE: 0x1b, F4: 0x73, LWIN: 0x5b, RWIN: 0x5c } as const;
+
+export interface SystemKey { vkCode: number; alt: boolean; ctrl: boolean; shift: boolean }
+
+/** Why this system key must be swallowed, or null to let it through. Task Manager (Ctrl+Shift+Esc) is deliberately NOT blocked: it is
+ *  the way out if anything ever goes wrong, and Ctrl+Alt+Del can't be blocked by any program. */
+export function swallowSystemKey(k: SystemKey): string | null {
+  if (k.vkCode === VK.LWIN || k.vkCode === VK.RWIN) return "the Windows key (Start menu, Win+Tab, and every Win+ shortcut)";
+  if (k.alt && k.vkCode === VK.TAB) return "Alt+Tab (switching programs)";
+  if (k.alt && k.vkCode === VK.ESCAPE) return "Alt+Esc (switching programs)";
+  if (k.alt && k.vkCode === VK.F4) return "Alt+F4 (closing the window)";
+  if (k.ctrl && !k.shift && !k.alt && k.vkCode === VK.ESCAPE) return "Ctrl+Esc (Start menu)";
+  return null;
+}
+
+/** The command line for the key-guard helper: it watches the keyboard while the app's window (appPid) is in front, and quits by itself
+ *  when the app (parentPid) is gone. Plain, visible arguments — nothing hidden or encoded. */
+export function keyGuardArgs(scriptPath: string, appPid: number, parentPid: number): string[] {
+  return ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", scriptPath, "-AppPid", String(appPid), "-ParentPid", String(parentPid)];
 }
 
 /** Exams are taken on ONE screen: a second display lets someone read from another screen. Returns the message to show, or null. */
