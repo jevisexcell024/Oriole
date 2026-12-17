@@ -101,6 +101,8 @@ export function Session() {
   const sync = useAnswerSync(attemptId);
   const reader = useReadAloud();
   const bandwidth = useBandwidthManager();
+  const bandwidthRef = useRef(bandwidth);
+  bandwidthRef.current = bandwidth;
 
   // Use batched uploads when not on a high-quality connection to reduce HTTP overhead.
   // The batch endpoint piggybacks control state, so we get pause/terminate/messages
@@ -502,11 +504,12 @@ export function Session() {
   // Periodic webcam snapshot upload for the live proctoring wall.
   // Uses adaptive settings based on connection quality to minimize bandwidth.
   // When batching is enabled, snapshots are queued and sent with other data.
+  const webcamEnabled = ld?.webcam ?? true;
+  const snapshotTier = bandwidth.tier;
+  const { queueSnapshot } = batch;
   useEffect(() => {
-    if (!proctored || !cameraReady || !(ld?.webcam ?? true) || !attemptId) return;
-
-    // Get snapshot config based on current bandwidth tier
-    const getConfig = () => getSnapshotConfig(bandwidth.tier);
+    if (!proctored || !cameraReady || !webcamEnabled || !attemptId) return;
+    const config = getSnapshotConfig(snapshotTier);
 
     let stopped = false;
     let failureBackoff = 1; // Multiplier for delay after failures
@@ -527,7 +530,6 @@ export function Session() {
       }
 
       // Capture with adaptive settings (resolution, quality, grayscale)
-      const config = getConfig();
       const result = captureAdaptiveSnapshot(v, config);
 
       if (!result) {
@@ -537,7 +539,7 @@ export function Session() {
 
       // When batching is enabled, queue the snapshot instead of sending immediately
       if (useBatching) {
-        batch.queueSnapshot({ image: result.dataUrl, capturedAt: Date.now() });
+        queueSnapshot({ image: result.dataUrl, capturedAt: Date.now() });
         // Schedule next capture - no backoff needed since batching handles retries
         schedule(config.intervalMs);
         return;
@@ -548,10 +550,11 @@ export function Session() {
 
       try {
         await api.post(`/attempts/${attemptId}/snapshot`, { image: result.dataUrl });
+        if (stopped) return;
 
         // Report success to bandwidth manager (may trigger tier upgrade)
         const latency = performance.now() - startTime;
-        bandwidth.reportSuccess(latency);
+        bandwidthRef.current.reportSuccess(latency);
 
         // Reset failure backoff on success
         failureBackoff = 1;
@@ -559,8 +562,9 @@ export function Session() {
         // Schedule next capture at tier-appropriate interval
         schedule(config.intervalMs);
       } catch {
+        if (stopped) return;
         // Report failure to bandwidth manager (may trigger tier degradation)
-        bandwidth.reportFailure();
+        bandwidthRef.current.reportFailure();
 
         // Exponential backoff on failures, capped at 2 minutes
         failureBackoff = Math.min(4, failureBackoff * 2);
@@ -575,7 +579,8 @@ export function Session() {
       stopped = true;
       if (timer) clearTimeout(timer);
     };
-  }, [proctored, cameraReady, attemptId, ld, videoRef, bandwidth, useBatching, batch]);
+    // Keep the capture timer across countdown renders; only restart for a capture setting change.
+  }, [proctored, cameraReady, attemptId, webcamEnabled, videoRef, snapshotTier, useBatching, queueSnapshot]);
 
   // Check-in has the hard block. Keep the existing server policy if the
   // heuristic also detects private browsing during the session.
