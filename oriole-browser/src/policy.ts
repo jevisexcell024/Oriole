@@ -90,14 +90,44 @@ export function isExitShortcut(i: KeyInput): boolean {
   return (i.type === "keyDown" || i.type === "rawKeyDown") && i.key.toLowerCase() === "q" && i.control && i.alt && i.shift;
 }
 
+const EXIT_SCRYPT_PREFIX = "scrypt";
+const EXIT_SCRYPT_N = 1 << 14;
+const EXIT_SCRYPT_R = 8;
+const EXIT_SCRYPT_P = 1;
+const EXIT_SCRYPT_KEYLEN = 32;
+const EXIT_SCRYPT_SALT_BYTES = 16;
+
 export function hashExitPassword(password: string): string {
-  return crypto.createHash("sha256").update(password, "utf8").digest("hex");
+  const salt = crypto.randomBytes(EXIT_SCRYPT_SALT_BYTES);
+  const derived = crypto.scryptSync(password, salt, EXIT_SCRYPT_KEYLEN, {
+    N: EXIT_SCRYPT_N,
+    r: EXIT_SCRYPT_R,
+    p: EXIT_SCRYPT_P,
+  });
+  return `${EXIT_SCRYPT_PREFIX}$${EXIT_SCRYPT_N}$${EXIT_SCRYPT_R}$${EXIT_SCRYPT_P}$${salt.toString("hex")}$${derived.toString("hex")}`;
 }
 
 /** Does this password match the configured hash? Always false when no exit password was configured. */
 export function exitPasswordOk(password: string, hash: string | undefined): boolean {
   if (!hash || typeof password !== "string" || password.length === 0) return false;
-  const a = Buffer.from(hashExitPassword(password));
+
+  const parts = hash.split("$");
+  if (parts.length === 6 && parts[0] === EXIT_SCRYPT_PREFIX) {
+    const n = Number(parts[1]);
+    const r = Number(parts[2]);
+    const p = Number(parts[3]);
+    const saltHex = parts[4];
+    const expectedHex = parts[5];
+    if (!Number.isFinite(n) || !Number.isFinite(r) || !Number.isFinite(p)) return false;
+
+    const salt = Buffer.from(saltHex, "hex");
+    const expected = Buffer.from(expectedHex, "hex");
+    const actual = crypto.scryptSync(password, salt, expected.length, { N: n, r, p });
+    return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+  }
+
+  // Backward compatibility: legacy unsalted SHA-256 hex hash.
+  const a = Buffer.from(crypto.createHash("sha256").update(password, "utf8").digest("hex"));
   const b = Buffer.from(hash.toLowerCase());
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
