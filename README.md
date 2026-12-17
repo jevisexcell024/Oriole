@@ -32,7 +32,7 @@ npm run dev      # web + api, concurrently — see package.json for the exact po
 |------|-------|----------|
 | Candidate | candidate@orcalis.dev | password123 |
 | Admin | admin@orcalis.dev | password123 |
-
+ 
 ## What works end-to-end
 1. **Auth** — login, 2FA, Microsoft SSO, session cookies
 2. **Candidate flow** — my exams, check-in, proctored session (server-timed,
